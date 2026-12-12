@@ -195,8 +195,9 @@ impl IndexWriter {
     ///     field_name (str): The field name for which we want to filter deleted docs.
     ///     field_value (PyAny): Python object with the value we want to filter.
     ///
-    /// If the field_name is not on the schema raises ValueError exception.
-    /// If the field_value is not supported raises Exception.
+    /// Raises ValueError if the field is missing from the schema, if an unsigned
+    /// field receives a negative integer or a string, or if an IP address field
+    /// receives an invalid address.
     fn delete_documents_by_term(
         &mut self,
         py: Python,
@@ -204,9 +205,9 @@ impl IndexWriter {
         field_value: &Bound<PyAny>,
     ) -> PyResult<u64> {
         let field = get_field(&self.schema, field_name)?;
-        // Extract by the schema's field type, as make_term does. extract_value()
-        // makes any int an i64 and any str text, so an int on a u64 or f64
-        // field, or an IP string, built a term that matched nothing.
+        // Use the schema's type as in make_term. The term dictionary compares
+        // value bytes without the type tag, so a mistyped term can miss the
+        // intended document or delete a different one.
         let field_type =
             self.schema.get_field_entry(field).field_type().value_type();
         let value =
