@@ -1671,9 +1671,9 @@ matching the given query using the same query parser as used in search queries.<
 <li><strong>field_value (PyAny):</strong>  Python object with the value we want to filter.</li>
 </ul>
 
-<p>Raises ValueError if the field is missing from the schema or the value
-cannot be converted to the field's type. For example, an unsigned field
-rejects negative integers and an IP address field rejects invalid addresses.</p>
+<p>Raises ValueError if the field is missing from the schema, if an unsigned
+field receives a negative integer or a string, or if an IP address field
+receives an invalid address.</p>
 </div>
 
 

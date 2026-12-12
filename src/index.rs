@@ -195,9 +195,9 @@ impl IndexWriter {
     ///     field_name (str): The field name for which we want to filter deleted docs.
     ///     field_value (PyAny): Python object with the value we want to filter.
     ///
-    /// Raises ValueError if the field is missing from the schema or the value
-    /// cannot be converted to the field's type. For example, an unsigned field
-    /// rejects negative integers and an IP address field rejects invalid addresses.
+    /// Raises ValueError if the field is missing from the schema, if an unsigned
+    /// field receives a negative integer or a string, or if an IP address field
+    /// receives an invalid address.
     fn delete_documents_by_term(
         &mut self,
         py: Python,
