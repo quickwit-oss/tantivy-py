@@ -731,7 +731,7 @@ class TestUpdateClass(object):
         schema = (
             SchemaBuilder()
             .add_integer_field("iid", indexed=True)
-            .add_unsigned_field("uid", indexed=True)
+            .add_unsigned_field("uid", indexed=True, stored=True)
             .add_float_field("score", indexed=True)
             .add_ip_addr_field("ip", indexed=True)
             .build()
@@ -743,12 +743,39 @@ class TestUpdateClass(object):
                 {"iid": 7, "uid": 7, "score": 2.0, "ip": "10.0.0.1"}, schema
             )
         )
+        # Encoding 7 and 2 as signed integers would match this document's
+        # unsigned ID (sign bit flipped) and float (bit pattern 2), respectively.
+        other_uid = 2**63 + 7
+        writer.add_document(
+            Document.from_dict(
+                {"iid": 8, "uid": other_uid, "score": 1e-323, "ip": "10.0.0.2"}, schema
+            )
+        )
         writer.commit()
 
         writer.delete_documents_by_term(field, value)
         writer.commit()
         index.reload()
-        assert index.searcher().num_docs == 0
+        searcher = index.searcher()
+        assert searcher.num_docs == 1
+        [(_, address)] = searcher.search(Query.all_query()).hits
+        assert searcher.doc(address).get_first("uid") == other_uid
+
+    @pytest.mark.parametrize(
+        "field, value",
+        [("uid", -1), ("uid", "seven"), ("ip", "invalid")],
+    )
+    def test_delete_documents_by_term_invalid_value(self, field, value):
+        schema = (
+            SchemaBuilder()
+            .add_unsigned_field("uid", indexed=True)
+            .add_ip_addr_field("ip", indexed=True)
+            .build()
+        )
+        index = Index(schema)
+        writer = index.writer(15_000_000, 1)
+        with pytest.raises(ValueError, match=field):
+            writer.delete_documents_by_term(field, value)
 
 
 class TestFromDiskClass(object):
