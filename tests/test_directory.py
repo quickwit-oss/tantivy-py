@@ -14,7 +14,14 @@ import time
 
 import pytest
 
-from tantivy import Directory, Document, FileWriter, Index, SchemaBuilder
+from tantivy import (
+    Directory,
+    Document,
+    FileReader,
+    FileWriter,
+    Index,
+    SchemaBuilder,
+)
 
 
 class MemoryDirectory:
@@ -39,6 +46,7 @@ class MemoryDirectory:
             return MemoryReader(self, self.files[path])
 
     def exists(self, path):
+        self._log("exists", path)
         with self.mutex:
             return path in self.files
 
@@ -60,6 +68,9 @@ class MemoryDirectory:
             self.files[path] = bytes(data)
 
     def open_write(self, path):
+        with self.mutex:
+            if path in self.files:
+                raise FileExistsError(path)
         return MemoryWriter(self, path)
 
     def acquire_lock(self, path):
@@ -142,6 +153,39 @@ def directory():
 def test_reference_directory_satisfies_the_protocols(directory):
     assert isinstance(directory, Directory)
     assert isinstance(directory.open_write("x"), FileWriter)
+    directory.files["y"] = b"abc"
+    assert isinstance(directory.open_read("y"), FileReader)
+
+
+def test_abort_is_optional(directory):
+    # A writer without abort() still matches the protocol and works.
+    class PlainWriter:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def write(self, data):
+            self.inner.write(data)
+
+        def close(self):
+            self.inner.close()
+
+    class Plain(MemoryDirectory):
+        def open_write(self, path):
+            return PlainWriter(super().open_write(path))
+
+    plain = Plain()
+    assert isinstance(plain.open_write("x"), FileWriter)
+    _add(Index(_schema(), path=plain), "one")
+    assert _titles(Index.open(plain)) == ["one"]
+
+
+def test_writes_do_not_check_exists_first(directory):
+    index = Index(_schema(), path=directory)
+    directory.calls.clear()
+    _add(index, "one")
+    written = {call[1] for call in directory.calls if call[0] == "open_read"}
+    assert written, "the commit opened its new files"
+    assert not [c for c in directory.calls if c[0] == "exists" and c[1] in written]
 
 
 def test_create_search_and_reopen(directory):
@@ -478,12 +522,58 @@ def test_object_without_the_methods_is_rejected():
             Index.open(wrong)
 
 
-def test_pathlib_paths_still_work(tmp_path: pathlib.Path):
+def test_directory_methods_must_be_callable():
+    class Half(MemoryDirectory):
+        exists = True
+
+    with pytest.raises(TypeError, match="these are not callable: exists"):
+        Index(_schema(), path=Half())
+
+
+def test_errors_looking_up_methods_propagate():
+    class Raising(MemoryDirectory):
+        @property
+        def delete(self):
+            raise RuntimeError("cannot connect")
+
+    with pytest.raises(RuntimeError, match="cannot connect"):
+        Index(_schema(), path=Raising())
+
+
+def test_directory_repr_is_never_called(directory):
+    # repr() can fail or reveal connection details.
+    class Secret(MemoryDirectory):
+        def __repr__(self):
+            raise AssertionError("repr() was called")
+
+    _add(Index(_schema(), path=Secret()), "one")
+
+
+def test_os_pathlike_paths_are_accepted(tmp_path: pathlib.Path):
+    # An addition: the bindings previously took only str.
     index = Index(_schema(), path=tmp_path)
     _add(index, "on disk")
     assert Index.exists(tmp_path)
     assert _titles(Index.open(tmp_path)) == ["on disk"]
     assert Index.is_compatible(str(tmp_path))
+
+
+def test_fspath_errors_propagate():
+    class BrokenPath:
+        def __fspath__(self):
+            raise RuntimeError("no path today")
+
+    with pytest.raises(RuntimeError, match="no path today"):
+        Index.open(BrokenPath())
+
+
+def test_bytes_fspath_is_rejected():
+    class BytesPath:
+        def __fspath__(self):
+            return b"/tmp/index"
+
+    with pytest.raises(TypeError, match=r"BytesPath.__fspath__\(\) returned bytes"):
+        Index.open(BytesPath())
 
 
 # Exits right after committing, while the reader-reload threads tantivy

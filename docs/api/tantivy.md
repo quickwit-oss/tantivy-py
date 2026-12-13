@@ -14,7 +14,7 @@ title: tantivy
                         <label class="view-source-button" for="mod-tantivy-view-source"><span>View Source</span></label>
 
                         <div class="pdoc-code codehilite"><pre><span></span><span id="L-1"><a href="#L-1"><span class="linenos">1</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">.tantivy</span><span class="w"> </span><span class="kn">import</span> <span class="o">*</span>
-</span><span id="L-2"><a href="#L-2"><span class="linenos">2</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">.directory</span><span class="w"> </span><span class="kn">import</span> <span class="n">Directory</span><span class="p">,</span> <span class="n">DirectoryLock</span><span class="p">,</span> <span class="n">FileWriter</span>
+</span><span id="L-2"><a href="#L-2"><span class="linenos">2</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">.directory</span><span class="w"> </span><span class="kn">import</span> <span class="n">Directory</span><span class="p">,</span> <span class="n">DirectoryLock</span><span class="p">,</span> <span class="n">FileReader</span><span class="p">,</span> <span class="n">FileWriter</span>
 </span></pre></div>
 
 

@@ -52,8 +52,15 @@ class FileWriter(Protocol):
     """A file being written, returned by ``Directory.open_write``.
 
     The file must not become visible (to ``exists`` or ``open_read``) until
-    ``close`` returns. Index files are written once and
-    never modified afterwards.
+    ``close`` returns. Index files are written once and never modified
+    afterwards.
+
+    A writer may also have an ``abort()`` method, taking no arguments. If it
+    does, tantivy calls it instead of ``close`` when it abandons the file,
+    for example after an error or a failed ``write``, so the backend can
+    discard the partial data. Without one, an abandoned file is simply never
+    closed. It is not declared here, so that writers without it still match
+    this protocol.
     """
 
     def write(self, data: bytes) -> Optional[int]:
@@ -66,14 +73,6 @@ class FileWriter(Protocol):
 
     def close(self) -> None:
         """Finish the file and make it visible. Called once."""
-
-    def abort(self) -> None:
-        """Discard a file that will not be finished. Optional.
-
-        Called instead of ``close`` when tantivy abandons a file, for example
-        after an error. If the writer has no ``abort`` method, nothing is
-        called.
-        """
 
 
 @runtime_checkable
@@ -112,7 +111,12 @@ class Directory(Protocol):
         """
 
     def open_write(self, path: str) -> FileWriter:
-        """Start writing a new file. tantivy never writes an existing file."""
+        """Start writing a new file.
+
+        Raises FileExistsError if the file already exists. tantivy never
+        intends to overwrite a file, so this only happens if something else
+        wrote it.
+        """
 
     def acquire_lock(self, path: str) -> Optional[DirectoryLock]:
         """Try to take the lock named ``path``, without waiting.

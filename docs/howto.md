@@ -16,7 +16,8 @@ only supports python3.
 ## Store an index somewhere other than local disk
 
 `Index`, `Index.open`, `Index.exists` and `Index.is_compatible` take a
-filesystem path, or any object implementing the `tantivy.Directory` protocol.
+filesystem path (a `str`, or since this release any `os.PathLike` such as
+`pathlib.Path`), or any object implementing the `tantivy.Directory` protocol.
 tantivy then reads and writes the index through that object, which can keep
 the files anywhere: object storage, a database, memory. tantivy-py itself
 only ships the filesystem and in-memory (`path=None`) storage; support for
@@ -32,7 +33,7 @@ index's root, such as `meta.json`.
 | `delete(path)` | Delete a file; raise `FileNotFoundError` if missing. |
 | `atomic_read(path) -> bytes` | A whole (small) file; raise `FileNotFoundError` if missing. |
 | `atomic_write(path, data)` | Replace a file atomically. Writing `meta.json` is a commit. |
-| `open_write(path) -> writer` | Start a new file. The writer gets `write(data)` calls with chunks of at most 1 MiB, each returning `None` or `len(data)`, then `close()`, after which the file must be visible. An optional `abort()` is called instead if tantivy abandons the file or a write failed. |
+| `open_write(path) -> writer` | Start a new file; raise `FileExistsError` if it exists. The writer gets `write(data)` calls with chunks of at most 1 MiB, each returning `None` or `len(data)`, then `close()`, after which the file must be visible. An optional `abort()` is called instead if tantivy abandons the file or a write failed. |
 | `acquire_lock(path) -> handle or None` | Take a lock without waiting, returning a handle with `release()`, or `None` if it is held elsewhere. |
 
 tantivy calls these from several threads at once, so they must be
@@ -95,6 +96,9 @@ class MemoryDirectory:
             self.files[path] = bytes(data)
 
     def open_write(self, path):
+        with self.mutex:
+            if path in self.files:
+                raise FileExistsError(path)
         directory, chunks = self, []
 
         class Writer:

@@ -29,7 +29,10 @@ use std::{
 };
 
 use pyo3::{
-    exceptions::{PyFileExistsError, PyFileNotFoundError, PyPermissionError},
+    exceptions::{
+        PyAttributeError, PyFileExistsError, PyFileNotFoundError,
+        PyPermissionError,
+    },
     prelude::*,
     sync::PyOnceLock,
     types::PyBytes,
@@ -44,7 +47,7 @@ use tantivy::{
     HasLen,
 };
 
-use crate::directory::not_a_directory;
+use crate::directory::{not_a_directory, type_name};
 
 /// The methods a directory object must have; see `tantivy.Directory`.
 const REQUIRED_METHODS: [&str; 7] = [
@@ -157,7 +160,7 @@ fn with_gil<T>(f: impl FnOnce(Python<'_>) -> T) -> io::Result<T> {
 #[derive(Clone)]
 pub(crate) struct PyDirectory {
     inner: Arc<Py<PyAny>>,
-    /// `repr()` of the object, for debug output and error messages.
+    /// The object's type name, for debug output.
     name: Arc<str>,
     watchers: Arc<WatchCallbackList>,
 }
@@ -170,17 +173,31 @@ impl fmt::Debug for PyDirectory {
 
 impl PyDirectory {
     pub(crate) fn new(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let missing: Vec<&str> = REQUIRED_METHODS
-            .into_iter()
-            .filter(|method| !obj.hasattr(*method).unwrap_or(false))
-            .collect();
-        if !missing.is_empty() {
-            return Err(not_a_directory(obj, &missing, REQUIRED_METHODS.len()));
+        let mut missing = Vec::new();
+        let mut not_callable = Vec::new();
+        for method in REQUIRED_METHODS {
+            match obj.getattr(method) {
+                Ok(attr) if attr.is_callable() => {}
+                Ok(_) => not_callable.push(method),
+                Err(e) if e.is_instance_of::<PyAttributeError>(obj.py()) => {
+                    missing.push(method)
+                }
+                // A property or __getattr__ that raised something else.
+                Err(e) => return Err(e),
+            }
+        }
+        if !missing.is_empty() || !not_callable.is_empty() {
+            return Err(not_a_directory(
+                obj,
+                &missing,
+                &not_callable,
+                REQUIRED_METHODS.len(),
+            ));
         }
         shutdown::register(obj.py())?;
         Ok(PyDirectory {
             inner: Arc::new(obj.clone().unbind()),
-            name: obj.repr()?.to_string().into(),
+            name: type_name(obj).into(),
             watchers: Arc::default(),
         })
     }
@@ -288,12 +305,9 @@ impl Directory for PyDirectory {
             },
         };
         let name = path_str(path).map_err(io_error)?;
-        let exists = self
-            .call(|dir| dir.call_method1("exists", (name,))?.extract::<bool>())
-            .map_err(io_error)?;
-        if exists {
-            return Err(OpenWriteError::FileAlreadyExists(path.to_owned()));
-        }
+        // No exists() check first: it costs a round trip and cannot make
+        // creation exclusive anyway. The backend raises FileExistsError,
+        // which `io_error` turns into FileAlreadyExists.
         let writer = self
             .call(|dir| Ok(dir.call_method1("open_write", (name,))?.unbind()))
             .map_err(io_error)?;
