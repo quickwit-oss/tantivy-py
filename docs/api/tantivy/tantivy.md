@@ -78,6 +78,74 @@ Tantivy is, in fact, strongly inspired by Lucene's design.</p>
                 </section>
 </main>
 
+## DateTimePrecision
+
+<main class="pdoc">
+<section id="DateTimePrecision">
+                    <div class="attr class">
+            
+    <span class="def">class</span>
+    <span class="name">DateTimePrecision</span>:
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision"></a>
+    
+            <div class="docstring"><p>Enum representing precision for fast date field truncation.</p>
+</div>
+
+
+                            <div id="DateTimePrecision.Microseconds" class="classattr">
+                                <div class="attr variable">
+            <span class="name">Microseconds</span>        =
+<span class="default_value"><a href="#DateTimePrecision.Microseconds">DateTimePrecision.Microseconds</a></span>
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision.Microseconds"></a>
+    
+    
+
+                            </div>
+                            <div id="DateTimePrecision.Milliseconds" class="classattr">
+                                <div class="attr variable">
+            <span class="name">Milliseconds</span>        =
+<span class="default_value"><a href="#DateTimePrecision.Milliseconds">DateTimePrecision.Milliseconds</a></span>
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision.Milliseconds"></a>
+    
+    
+
+                            </div>
+                            <div id="DateTimePrecision.Nanoseconds" class="classattr">
+                                <div class="attr variable">
+            <span class="name">Nanoseconds</span>        =
+<span class="default_value"><a href="#DateTimePrecision.Nanoseconds">DateTimePrecision.Nanoseconds</a></span>
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision.Nanoseconds"></a>
+    
+    
+
+                            </div>
+                            <div id="DateTimePrecision.Seconds" class="classattr">
+                                <div class="attr variable">
+            <span class="name">Seconds</span>        =
+<span class="default_value"><a href="#DateTimePrecision.Seconds">DateTimePrecision.Seconds</a></span>
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision.Seconds"></a>
+    
+    
+
+                            </div>
+                </section>
+</main>
+
 ## DocAddress
 
 <main class="pdoc">
@@ -1702,8 +1770,9 @@ matching the given query using the same query parser as used in search queries.<
 <li><strong>field_value (PyAny):</strong>  Python object with the value we want to filter.</li>
 </ul>
 
-<p>If the field_name is not on the schema raises ValueError exception.
-If the field_value is not supported raises Exception.</p>
+<p>Raises ValueError if the field is missing from the schema, if an unsigned
+field receives a negative integer or a string, or if an IP address field
+receives an invalid address.</p>
 </div>
 
 
@@ -2624,7 +2693,7 @@ given a document id.</li>
                                 <div class="attr function">
             
         <span class="def">def</span>
-        <span class="name">add_date_field</span><span class="signature pdoc-code condensed">(<span class="param"><span class="bp">self</span>, </span><span class="param"><span class="o">/</span>, </span><span class="param"><span class="n">name</span>, </span><span class="param"><span class="n">stored</span><span class="o">=</span><span class="kc">False</span>, </span><span class="param"><span class="n">indexed</span><span class="o">=</span><span class="kc">False</span>, </span><span class="param"><span class="n">fast</span><span class="o">=</span><span class="kc">False</span></span><span class="return-annotation">):</span></span>
+        <span class="name">add_date_field</span><span class="signature pdoc-code multiline">(<span class="param">    <span class="bp">self</span>,</span><span class="param">    <span class="o">/</span>,</span><span class="param">    <span class="n">name</span>,</span><span class="param">    <span class="n">stored</span><span class="o">=</span><span class="kc">False</span>,</span><span class="param">    <span class="n">indexed</span><span class="o">=</span><span class="kc">False</span>,</span><span class="param">    <span class="n">fast</span><span class="o">=</span><span class="kc">False</span>,</span><span class="param">    <span class="n">precision</span><span class="o">=</span><span class="bp">Ellipsis</span></span><span class="return-annotation">):</span></span>
 
         
     </div>
@@ -2644,6 +2713,12 @@ Defaults to False.</li>
 field is a column-oriented fashion storage for tantivy. It is
 designed for the fast random access of some document fields
 given a document id.</li>
+<li><strong>precision (DateTimePrecision, optional):</strong>  Precision of the values
+in the fast field, which is used for sorting, range queries
+and aggregations. Has no effect if <code>fast</code> is False. Indexed
+values are always truncated to seconds and stored values keep
+their full precision. Defaults to <a href="#DateTimePrecision.Seconds">DateTimePrecision.Seconds</a>.
+(note: Python <code>datetime</code> has microsecond resolution).</li>
 </ul>
 
 <p>Returns the associated field handle.

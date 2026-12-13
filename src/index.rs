@@ -6,7 +6,7 @@ use pyo3::{exceptions, prelude::*, types::PyAny};
 
 use crate::{
     directory::open_directory,
-    document::{extract_value, Document},
+    document::{extract_value_for_type, Document},
     get_field,
     parser_error::QueryParserErrorIntoPy,
     query::Query,
@@ -207,8 +207,9 @@ impl IndexWriter {
     ///     field_name (str): The field name for which we want to filter deleted docs.
     ///     field_value (PyAny): Python object with the value we want to filter.
     ///
-    /// If the field_name is not on the schema raises ValueError exception.
-    /// If the field_value is not supported raises Exception.
+    /// Raises ValueError if the field is missing from the schema, if an unsigned
+    /// field receives a negative integer or a string, or if an IP address field
+    /// receives an invalid address.
     fn delete_documents_by_term(
         &mut self,
         py: Python,
@@ -216,7 +217,13 @@ impl IndexWriter {
         field_value: &Bound<PyAny>,
     ) -> PyResult<u64> {
         let field = get_field(&self.schema, field_name)?;
-        let value = extract_value(field_value)?;
+        // Use the schema's type as in make_term. The term dictionary compares
+        // value bytes without the type tag, so a mistyped term can miss the
+        // intended document or delete a different one.
+        let field_type =
+            self.schema.get_field_entry(field).field_type().value_type();
+        let value =
+            extract_value_for_type(field_value, field_type, field_name)?;
         py.detach(move || {
             let term = match value {
                 Value::Null => {
@@ -228,7 +235,7 @@ impl IndexWriter {
                 Value::U64(num) => Term::from_field_u64(field, num),
                 Value::I64(num) => Term::from_field_i64(field, num),
                 Value::F64(num) => Term::from_field_f64(field, num),
-                Value::Date(d) => Term::from_field_date(field, d),
+                Value::Date(d) => crate::make_date_term(&self.schema, field, d),
                 Value::Facet(facet) => Term::from_facet(field, &facet),
                 Value::Bytes(_) => {
                     return Err(exceptions::PyValueError::new_err(format!(

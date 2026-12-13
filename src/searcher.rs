@@ -358,6 +358,9 @@ impl Searcher {
         order: Order,
         weight_by_field: Option<&str>,
     ) -> PyResult<SearchResult> {
+        if limit == 0 {
+            return Err(PyValueError::new_err("limit must be greater than 0"));
+        }
         py.detach(move || {
             let mut multicollector = MultiCollector::new();
 
