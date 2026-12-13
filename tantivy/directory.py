@@ -12,6 +12,26 @@ Paths are file names relative to the index's root, such as ``meta.json`` or
 ``0b1c....idx``. Report a missing file by raising ``FileNotFoundError``.
 tantivy calls these methods from its own threads, often several at once, so
 they must be thread-safe.
+
+Interpreter shutdown
+--------------------
+At a normal interpreter exit (the end of the program, ``sys.exit()``, or an
+uncaught exception), tantivy-py, before Python finalises:
+
+1. waits, for up to 10 seconds, for reader reloads started by commits to
+   finish, cleanup included, and for any call into a directory in progress;
+2. then stops tantivy's background threads from calling into Python, so
+   other background work still running (a merge, say) fails at its next
+   call, without publishing a commit;
+3. then releases every lock still held through a directory, including the
+   writer lock of an ``IndexWriter`` that is still alive.
+
+No cleanup is possible if the process ends abnormally: ``os._exit()``, a
+signal such as SIGKILL, a crash, or a lost machine. A backend whose locks
+outlive the process (for example a conditionally created object) needs its
+own way to recover a lock whose holder died, such as a lease that expires or
+a documented manual removal. Likewise ``abort()`` is not guaranteed to run,
+so partial uploads may need the storage's own expiry.
 """
 
 from __future__ import annotations

@@ -148,6 +148,17 @@ inherit from them.
 An `Index` notices commits made through itself straight away. Call
 `index.reload()` to pick up commits made by another process.
 
+At a normal interpreter exit, tantivy-py first waits (for up to 10 seconds)
+for reader reloads started by commits and any call into a directory in
+progress to finish, then stops its background threads from calling into
+Python (other background work, such as a merge, fails without publishing a
+commit), then releases every lock still held, including the
+writer lock of a writer that was never closed. If the process ends
+abnormally (`os._exit()`, SIGKILL, a crash), nothing can be cleaned up: a
+backend whose locks outlive the process needs its own way to recover a lock
+whose holder died, and partial uploads may need the storage's own expiry,
+since `abort()` may never be called.
+
 ## Set up a development environment to work on tantivy-py itself
 
 Since tantivy-py includes Rust code, you need a working Rust toolchain.

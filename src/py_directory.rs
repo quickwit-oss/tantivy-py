@@ -21,7 +21,7 @@ use std::{
     ops::Range,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
     thread::{self, ThreadId},
@@ -72,29 +72,50 @@ const META_FILEPATH: &str = "meta.json";
 
 /// Interpreter shutdown.
 ///
-/// tantivy calls the directory from threads it does not join: in
-/// particular, each commit spawns a `watch-callbacks` thread that reloads
-/// readers, which opens the new segment files through the directory. If the
-/// process exits just after a commit, such a thread can try to take the GIL
-/// while CPython is finalising, which crashes the process (a segmentation
-/// fault, or "Fatal Python error: gilstate_tss_set").
+/// tantivy calls the directory from threads it does not join. Each commit
+/// spawns a `watch-callbacks` thread that reloads readers, which takes the
+/// meta lock and reads `meta.json` and the new segments through the
+/// directory; a live writer's merge threads do the same. A thread that takes
+/// the GIL while CPython finalises crashes the process (a segmentation fault,
+/// or "Fatal Python error: gilstate_tss_set"). And a lock whose `release()`
+/// never runs stays held in the backend, possibly for good.
 ///
-/// So the first Python directory registers an `atexit` hook, which runs
-/// before finalisation starts. It sets `SHUTTING_DOWN`, then releases the GIL
-/// and waits for callbacks already running to finish. From then on,
-/// callbacks from any thread other than the one running the shutdown fail
-/// with an error instead of entering Python. That thread may still call in,
-/// so objects it drops during shutdown (a writer releasing its lock) still
-/// reach the directory.
+/// So the first Python directory registers an `atexit` hook. `atexit` hooks
+/// run while the interpreter is still fully usable, before finalisation.
+/// The hook:
+///
+/// 1. Drains: with every call still allowed, waits (up to `DRAIN_TIMEOUT`)
+///    until every reader reload started by a commit has completed, cleanup
+///    included, and no call into Python is in progress. Commits never wait
+///    for their reloads; only shutdown does.
+/// 2. Closes: from then on, calls into Python from any thread other than the
+///    one running the hook fail with an error instead.
+/// 3. Releases every directory lock still held, such as the writer lock of
+///    an `IndexWriter` still alive at exit. CPython does not guarantee that
+///    objects alive at exit are ever destroyed, so the lock's own destructor
+///    cannot be relied on to release it.
 mod shutdown {
+    use std::sync::{Mutex, Weak};
+
+    use futures::FutureExt;
+    use tantivy::FutureResult;
+
     use super::*;
 
-    static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+    const OPEN: u8 = 0;
+    const DRAINING: u8 = 1;
+    const CLOSED: u8 = 2;
+
+    static STATE: AtomicU8 = AtomicU8::new(OPEN);
     static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
     static SHUTDOWN_THREAD: OnceLock<ThreadId> = OnceLock::new();
     static HOOK: PyOnceLock<()> = PyOnceLock::new();
+    /// Reader reloads started by commits and not yet known to be complete.
+    static RELOADS: Mutex<Vec<FutureResult<()>>> = Mutex::new(Vec::new());
+    /// Every lock acquired through a Python directory and not yet dropped.
+    static LOCKS: Mutex<Vec<Weak<HeldLock>>> = Mutex::new(Vec::new());
 
-    /// Longest the shutdown hook waits for running callbacks.
+    /// Longest the hook waits for background work to finish.
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Register the shutdown hook, once per process.
@@ -107,32 +128,82 @@ mod shutdown {
         Ok(())
     }
 
+    /// Remember a reload so shutdown can wait for it.
+    pub(super) fn track_reload(reload: FutureResult<()>) {
+        let mut reloads = RELOADS.lock().unwrap_or_else(|e| e.into_inner());
+        prune_finished(&mut reloads);
+        reloads.push(reload);
+    }
+
+    /// Drop the reloads that have completed. Polling a `FutureResult` does
+    /// not block.
+    fn prune_finished(reloads: &mut Vec<FutureResult<()>>) {
+        reloads.retain_mut(|reload| reload.now_or_never().is_none());
+    }
+
+    /// Remember a lock so shutdown can release it if nothing else does.
+    pub(super) fn track_lock(lock: &Arc<HeldLock>) {
+        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|lock| lock.strong_count() > 0);
+        locks.push(Arc::downgrade(lock));
+    }
+
+    fn idle() -> bool {
+        let mut reloads = RELOADS.lock().unwrap_or_else(|e| e.into_inner());
+        prune_finished(&mut reloads);
+        reloads.is_empty() && IN_FLIGHT.load(Ordering::SeqCst) == 0
+    }
+
     #[pyfunction]
     fn stop_directory_callbacks(py: Python<'_>) {
         let _ = SHUTDOWN_THREAD.set(thread::current().id());
-        SHUTTING_DOWN.store(true, Ordering::SeqCst);
-        // Running callbacks may need the GIL to finish.
-        py.detach(|| {
+        STATE.store(DRAINING, Ordering::SeqCst);
+        // Release the GIL: the work being waited for needs it.
+        let drained = py.detach(|| {
             let deadline = Instant::now() + DRAIN_TIMEOUT;
+            while !idle() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let drained = idle();
+            STATE.store(CLOSED, Ordering::SeqCst);
+            // Calls that started before the state changed are allowed to
+            // finish; no new ones from other threads can start.
             while IN_FLIGHT.load(Ordering::SeqCst) > 0
                 && Instant::now() < deadline
             {
                 thread::sleep(Duration::from_millis(1));
             }
+            drained
         });
+        if !drained {
+            eprintln!(
+                "tantivy: background index work was still running at exit \
+                 after {}s; it was stopped",
+                DRAIN_TIMEOUT.as_secs()
+            );
+        }
+        let locks: Vec<_> = LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .filter_map(|lock| lock.upgrade())
+            .collect();
+        for lock in locks {
+            lock.release(py);
+        }
     }
 
-    /// Marks a callback as running; refused once shutdown has begun.
+    /// Marks a call into Python as running; refused once closed.
     pub(super) struct InFlight(());
 
     impl InFlight {
         pub(super) fn enter() -> io::Result<Self> {
-            // Count first, then check: the hook sets the flag first, then
-            // waits for the count, so a callback is either refused or
+            // Count first, then check: the hook changes the state first,
+            // then waits for the count, so a call is either refused or
             // waited for.
             IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
             let guard = InFlight(());
-            if SHUTTING_DOWN.load(Ordering::SeqCst)
+            if STATE.load(Ordering::SeqCst) == CLOSED
                 && SHUTDOWN_THREAD.get() != Some(&thread::current().id())
             {
                 return Err(io::Error::other(
@@ -340,7 +411,8 @@ impl Directory for PyDirectory {
             // Readers on this directory reload on commit, as with tantivy's
             // RamDirectory. Commits by other processes are picked up with
             // `Index.reload()`.
-            drop(self.watchers.broadcast());
+            // Shutdown waits for the reload to finish; the commit doesn't.
+            shutdown::track_reload(self.watchers.broadcast());
         }
         Ok(())
     }
@@ -363,7 +435,11 @@ impl Directory for PyDirectory {
                 })
                 .map_err(io_error)?;
             if let Some(handle) = handle {
-                return Ok(DirectoryLock::from(Box::new(PyLock { handle })));
+                let lock = Arc::new(HeldLock {
+                    handle: std::sync::Mutex::new(Some(handle)),
+                });
+                shutdown::track_lock(&lock);
+                return Ok(DirectoryLock::from(Box::new(PyLock(lock))));
             }
             if retries_left == 0 {
                 return Err(LockError::LockBusy);
@@ -381,29 +457,36 @@ impl Directory for PyDirectory {
     }
 }
 
-/// Releases a lock by calling `release()` on the handle `acquire_lock`
-/// returned.
-struct PyLock {
-    handle: Py<PyAny>,
+/// A lock taken through `acquire_lock`, released exactly once: when tantivy
+/// drops it, or by the shutdown hook if that comes first.
+pub(crate) struct HeldLock {
+    /// The handle `acquire_lock` returned; `None` once released.
+    handle: std::sync::Mutex<Option<Py<PyAny>>>,
 }
+
+impl HeldLock {
+    fn take(&self) -> Option<Py<PyAny>> {
+        self.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Release with the GIL held.
+    fn release(&self, py: Python<'_>) {
+        if let Some(handle) = self.take() {
+            if let Err(e) = handle.call_method0(py, "release") {
+                eprintln!("tantivy: failed to release directory lock: {e}");
+            }
+        }
+    }
+}
+
+/// tantivy's handle on a `HeldLock`.
+struct PyLock(Arc<HeldLock>);
 
 impl Drop for PyLock {
     fn drop(&mut self) {
-        let released = with_gil(|py| {
-            self.handle
-                .call_method0(py, "release")
-                .map(drop)
-                .map_err(|e| e.to_string())
-        });
-        match released {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                eprintln!("tantivy: failed to release directory lock: {e}")
-            }
-            Err(e) => {
-                eprintln!("tantivy: could not release directory lock: {e}")
-            }
-        }
+        // Refused only after the shutdown hook, which has already released
+        // every lock still held, this one included.
+        let _ = with_gil(|py| self.0.release(py));
     }
 }
 

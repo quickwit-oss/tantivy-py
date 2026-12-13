@@ -121,6 +121,91 @@ class MemoryLock:
             self.directory.locks.discard(self.path)
 
 
+class DiskDirectory:
+    """A directory on local disk whose locks are files created exclusively,
+    so, like a lock in object storage, a lock that is never released
+    outlives the process."""
+
+    def __init__(self, root):
+        self.root = os.fspath(root)
+
+    def _path(self, path):
+        return os.path.join(self.root, path)
+
+    def open_read(self, path):
+        # Read it all now: the bytes stay valid after the file is deleted.
+        with open(self._path(path), "rb") as f:
+            return BytesReader(f.read())
+
+    def exists(self, path):
+        return os.path.exists(self._path(path))
+
+    def delete(self, path):
+        os.remove(self._path(path))
+
+    def atomic_read(self, path):
+        with open(self._path(path), "rb") as f:
+            return f.read()
+
+    def atomic_write(self, path, data):
+        tmp = self._path(path) + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, self._path(path))
+
+    def open_write(self, path):
+        if os.path.exists(self._path(path)):
+            raise FileExistsError(path)
+        return DiskWriter(self._path(path))
+
+    def acquire_lock(self, path):
+        try:
+            fd = os.open(self._path(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return None
+        os.close(fd)
+        return DiskLock(self._path(path))
+
+    def held_locks(self):
+        return sorted(p for p in os.listdir(self.root) if p.endswith(".lock"))
+
+
+class BytesReader:
+    def __init__(self, data):
+        self.data = data
+
+    def size(self):
+        return len(self.data)
+
+    def read_range(self, start, end):
+        return self.data[start:end]
+
+
+class DiskWriter:
+    def __init__(self, path):
+        self.path = path
+        self.file = open(path + ".partial", "wb")
+
+    def write(self, data):
+        self.file.write(data)
+
+    def close(self):
+        self.file.close()
+        os.replace(self.path + ".partial", self.path)
+
+    def abort(self):
+        self.file.close()
+        os.remove(self.path + ".partial")
+
+
+class DiskLock:
+    def __init__(self, path):
+        self.path = path
+
+    def release(self):
+        os.remove(self.path)
+
+
 def _schema():
     return (
         SchemaBuilder()
@@ -574,6 +659,87 @@ def test_bytes_fspath_is_rejected():
 
     with pytest.raises(TypeError, match=r"BytesPath.__fspath__\(\) returned bytes"):
         Index.open(BytesPath())
+
+
+# Child processes for the shutdown tests: argv = tests dir, index dir,
+# scenario. Each ends with the interpreter shutting down while index work
+# might still be using the directory.
+_SHUTDOWN_CHILD = """
+import sys, threading, time
+sys.path.insert(0, sys.argv[1])
+import test_directory as t
+
+root, scenario = sys.argv[2], sys.argv[3]
+reading = threading.Event()
+
+
+class SlowMetaRead(t.DiskDirectory):
+    # A background reader reload holds the meta lock and is still reading
+    # meta.json when the interpreter starts shutting down.
+    def atomic_read(self, path):
+        if (
+            path == "meta.json"
+            and ".tantivy-meta.lock" in self.held_locks()
+            and threading.current_thread() is not threading.main_thread()
+        ):
+            reading.set()
+            time.sleep(0.5)
+        return super().atomic_read(path)
+
+
+if scenario == "rapid-commits":
+    index = t.Index(t._schema(), path=t.DiskDirectory(root))
+    writer = index.writer(15_000_000, 1)
+    for i in range(20):
+        writer.add_document(t.Document(title="hello", body="body", n=i))
+        writer.commit()
+elif scenario == "slow-reload":
+    index = t.Index(t._schema(), path=SlowMetaRead(root))
+    t._add(index, "hello")
+    assert reading.wait(3), "the background reload never started"
+elif scenario in ("live-writer", "leaked-writer"):
+    index = t.Index(t._schema(), path=t.DiskDirectory(root))
+    index.config_reader("Manual")
+    writer = index.writer(15_000_000, 1)
+    writer.add_document(t.Document(title="hello", body="body", n=0))
+    writer.commit()
+    if scenario == "leaked-writer":
+        # CPython need not destroy objects still alive at exit; force that
+        # with a reference that is never released.
+        import ctypes
+        ctypes.pythonapi.Py_IncRef(ctypes.py_object(writer))
+"""
+
+
+@pytest.mark.parametrize(
+    "scenario", ["rapid-commits", "slow-reload", "live-writer", "leaked-writer"]
+)
+def test_shutdown_exits_cleanly_and_releases_locks(tmp_path, scenario):
+    # Regression tests for interpreter shutdown with a Python directory:
+    # - reload threads entering Python during finalisation crashed the
+    #   process (SIGSEGV, or "Fatal Python error: gilstate_tss_set");
+    # - a lock held by a background reload, or by a writer not destroyed at
+    #   exit, was never released, so the next process could not open the
+    #   index.
+    # The locks are files created exclusively, so a leaked one persists.
+    here = os.path.dirname(os.path.abspath(__file__))
+    for run in range(3):
+        root = tmp_path / f"run{run}"
+        root.mkdir()
+        result = subprocess.run(
+            [sys.executable, "-c", _SHUTDOWN_CHILD, here, str(root), scenario],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, (
+            f"exit status {result.returncode}\n{result.stderr[-2000:]}"
+        )
+        directory = DiskDirectory(root)
+        assert directory.held_locks() == [], result.stderr[-2000:]
+        index = Index.open(directory)
+        assert "hello" in _titles(index, "hello")
+        index.writer(15_000_000, 1)  # the writer lock is free
 
 
 # Exits right after committing, while the reader-reload threads tantivy
