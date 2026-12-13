@@ -157,7 +157,8 @@ writer lock of a writer that was never closed. If the process ends
 abnormally (`os._exit()`, SIGKILL, a crash), nothing can be cleaned up: a
 backend whose locks outlive the process needs its own way to recover a lock
 whose holder died, and partial uploads may need the storage's own expiry,
-since `abort()` may never be called.
+since `abort()` may never be called. If `close()` raises, tantivy does not
+call `abort()`; the backend cleans up whatever `close()` started.
 
 ## Set up a development environment to work on tantivy-py itself
 

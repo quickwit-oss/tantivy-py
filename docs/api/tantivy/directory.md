@@ -22,6 +22,28 @@ documentation: a directory does not need to inherit from them.</p>
 <code>0b1c....idx</code>. Report a missing file by raising <code>FileNotFoundError</code>.
 tantivy calls these methods from its own threads, often several at once, so
 they must be thread-safe.</p>
+
+<h2 id="interpreter-shutdown">Interpreter shutdown</h2>
+
+<p>At a normal interpreter exit (the end of the program, <code>sys.exit()</code>, or an
+uncaught exception), tantivy-py, before Python finalises:</p>
+
+<ol>
+<li>waits, for up to 10 seconds, for reader reloads started by commits to
+finish, cleanup included, and for any call into a directory in progress;</li>
+<li>then stops tantivy's background threads from calling into Python, so
+other background work still running (a merge, say) fails at its next
+call, without publishing a commit;</li>
+<li>then releases every lock still held through a directory, including the
+writer lock of an <code>IndexWriter</code> that is still alive.</li>
+</ol>
+
+<p>No cleanup is possible if the process ends abnormally: <code>os._exit()</code>, a
+signal such as SIGKILL, a crash, or a lost machine. A backend whose locks
+outlive the process (for example a conditionally created object) needs its
+own way to recover a lock whose holder died, such as a lease that expires or
+a documented manual removal. Likewise <code>abort()</code> is not guaranteed to run,
+so partial uploads may need the storage's own expiry.</p>
 </div>
 
                         <input id="mod-directory-view-source" class="view-source-toggle-state" type="checkbox" aria-hidden="true" tabindex="-1">
@@ -42,122 +64,148 @@ they must be thread-safe.</p>
 </span><span id="L-12"><a href="#L-12"><span class="linenos"> 12</span></a><span class="sd">``0b1c....idx``. Report a missing file by raising ``FileNotFoundError``.</span>
 </span><span id="L-13"><a href="#L-13"><span class="linenos"> 13</span></a><span class="sd">tantivy calls these methods from its own threads, often several at once, so</span>
 </span><span id="L-14"><a href="#L-14"><span class="linenos"> 14</span></a><span class="sd">they must be thread-safe.</span>
-</span><span id="L-15"><a href="#L-15"><span class="linenos"> 15</span></a><span class="sd">"""</span>
-</span><span id="L-16"><a href="#L-16"><span class="linenos"> 16</span></a>
-</span><span id="L-17"><a href="#L-17"><span class="linenos"> 17</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
-</span><span id="L-18"><a href="#L-18"><span class="linenos"> 18</span></a>
-</span><span id="L-19"><a href="#L-19"><span class="linenos"> 19</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Protocol</span><span class="p">,</span> <span class="n">runtime_checkable</span>
+</span><span id="L-15"><a href="#L-15"><span class="linenos"> 15</span></a>
+</span><span id="L-16"><a href="#L-16"><span class="linenos"> 16</span></a><span class="sd">Interpreter shutdown</span>
+</span><span id="L-17"><a href="#L-17"><span class="linenos"> 17</span></a><span class="sd">--------------------</span>
+</span><span id="L-18"><a href="#L-18"><span class="linenos"> 18</span></a><span class="sd">At a normal interpreter exit (the end of the program, ``sys.exit()``, or an</span>
+</span><span id="L-19"><a href="#L-19"><span class="linenos"> 19</span></a><span class="sd">uncaught exception), tantivy-py, before Python finalises:</span>
 </span><span id="L-20"><a href="#L-20"><span class="linenos"> 20</span></a>
-</span><span id="L-21"><a href="#L-21"><span class="linenos"> 21</span></a><span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"Directory"</span><span class="p">,</span> <span class="s2">"DirectoryLock"</span><span class="p">,</span> <span class="s2">"FileReader"</span><span class="p">,</span> <span class="s2">"FileWriter"</span><span class="p">]</span>
-</span><span id="L-22"><a href="#L-22"><span class="linenos"> 22</span></a>
-</span><span id="L-23"><a href="#L-23"><span class="linenos"> 23</span></a>
-</span><span id="L-24"><a href="#L-24"><span class="linenos"> 24</span></a><span class="nd">@runtime_checkable</span>
-</span><span id="L-25"><a href="#L-25"><span class="linenos"> 25</span></a><span class="k">class</span><span class="w"> </span><span class="nc">FileReader</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
-</span><span id="L-26"><a href="#L-26"><span class="linenos"> 26</span></a><span class="w">    </span><span class="sd">"""An open file, returned by ``Directory.open_read``.</span>
-</span><span id="L-27"><a href="#L-27"><span class="linenos"> 27</span></a>
-</span><span id="L-28"><a href="#L-28"><span class="linenos"> 28</span></a><span class="sd">    tantivy keeps the reader for as long as it uses the file, which can be</span>
-</span><span id="L-29"><a href="#L-29"><span class="linenos"> 29</span></a><span class="sd">    after the file is deleted or its name reused: a searcher opened before a</span>
-</span><span id="L-30"><a href="#L-30"><span class="linenos"> 30</span></a><span class="sd">    merge keeps reading the segments it started with. So a reader must keep</span>
-</span><span id="L-31"><a href="#L-31"><span class="linenos"> 31</span></a><span class="sd">    returning the same bytes for its whole life, whatever happens to the</span>
-</span><span id="L-32"><a href="#L-32"><span class="linenos"> 32</span></a><span class="sd">    path. An in-memory directory can hold a reference to the immutable</span>
-</span><span id="L-33"><a href="#L-33"><span class="linenos"> 33</span></a><span class="sd">    bytes; other backends can keep a file descriptor open or pin an object</span>
-</span><span id="L-34"><a href="#L-34"><span class="linenos"> 34</span></a><span class="sd">    version.</span>
-</span><span id="L-35"><a href="#L-35"><span class="linenos"> 35</span></a><span class="sd">    """</span>
+</span><span id="L-21"><a href="#L-21"><span class="linenos"> 21</span></a><span class="sd">1. waits, for up to 10 seconds, for reader reloads started by commits to</span>
+</span><span id="L-22"><a href="#L-22"><span class="linenos"> 22</span></a><span class="sd">   finish, cleanup included, and for any call into a directory in progress;</span>
+</span><span id="L-23"><a href="#L-23"><span class="linenos"> 23</span></a><span class="sd">2. then stops tantivy's background threads from calling into Python, so</span>
+</span><span id="L-24"><a href="#L-24"><span class="linenos"> 24</span></a><span class="sd">   other background work still running (a merge, say) fails at its next</span>
+</span><span id="L-25"><a href="#L-25"><span class="linenos"> 25</span></a><span class="sd">   call, without publishing a commit;</span>
+</span><span id="L-26"><a href="#L-26"><span class="linenos"> 26</span></a><span class="sd">3. then releases every lock still held through a directory, including the</span>
+</span><span id="L-27"><a href="#L-27"><span class="linenos"> 27</span></a><span class="sd">   writer lock of an ``IndexWriter`` that is still alive.</span>
+</span><span id="L-28"><a href="#L-28"><span class="linenos"> 28</span></a>
+</span><span id="L-29"><a href="#L-29"><span class="linenos"> 29</span></a><span class="sd">No cleanup is possible if the process ends abnormally: ``os._exit()``, a</span>
+</span><span id="L-30"><a href="#L-30"><span class="linenos"> 30</span></a><span class="sd">signal such as SIGKILL, a crash, or a lost machine. A backend whose locks</span>
+</span><span id="L-31"><a href="#L-31"><span class="linenos"> 31</span></a><span class="sd">outlive the process (for example a conditionally created object) needs its</span>
+</span><span id="L-32"><a href="#L-32"><span class="linenos"> 32</span></a><span class="sd">own way to recover a lock whose holder died, such as a lease that expires or</span>
+</span><span id="L-33"><a href="#L-33"><span class="linenos"> 33</span></a><span class="sd">a documented manual removal. Likewise ``abort()`` is not guaranteed to run,</span>
+</span><span id="L-34"><a href="#L-34"><span class="linenos"> 34</span></a><span class="sd">so partial uploads may need the storage's own expiry.</span>
+</span><span id="L-35"><a href="#L-35"><span class="linenos"> 35</span></a><span class="sd">"""</span>
 </span><span id="L-36"><a href="#L-36"><span class="linenos"> 36</span></a>
-</span><span id="L-37"><a href="#L-37"><span class="linenos"> 37</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-</span><span id="L-38"><a href="#L-38"><span class="linenos"> 38</span></a><span class="w">        </span><span class="sd">"""Size of the file in bytes."""</span>
-</span><span id="L-39"><a href="#L-39"><span class="linenos"> 39</span></a>
-</span><span id="L-40"><a href="#L-40"><span class="linenos"> 40</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_range</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">start</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">end</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
-</span><span id="L-41"><a href="#L-41"><span class="linenos"> 41</span></a><span class="w">        </span><span class="sd">"""Bytes ``start`` to ``end`` (exclusive) of the file.</span>
+</span><span id="L-37"><a href="#L-37"><span class="linenos"> 37</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+</span><span id="L-38"><a href="#L-38"><span class="linenos"> 38</span></a>
+</span><span id="L-39"><a href="#L-39"><span class="linenos"> 39</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Protocol</span><span class="p">,</span> <span class="n">runtime_checkable</span>
+</span><span id="L-40"><a href="#L-40"><span class="linenos"> 40</span></a>
+</span><span id="L-41"><a href="#L-41"><span class="linenos"> 41</span></a><span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"Directory"</span><span class="p">,</span> <span class="s2">"DirectoryLock"</span><span class="p">,</span> <span class="s2">"FileReader"</span><span class="p">,</span> <span class="s2">"FileWriter"</span><span class="p">]</span>
 </span><span id="L-42"><a href="#L-42"><span class="linenos"> 42</span></a>
-</span><span id="L-43"><a href="#L-43"><span class="linenos"> 43</span></a><span class="sd">        Must return exactly ``end - start`` bytes. Searches make many small</span>
-</span><span id="L-44"><a href="#L-44"><span class="linenos"> 44</span></a><span class="sd">        reads, so a directory over slow storage will usually want to cache</span>
-</span><span id="L-45"><a href="#L-45"><span class="linenos"> 45</span></a><span class="sd">        them; index files never change once written, which makes caching</span>
-</span><span id="L-46"><a href="#L-46"><span class="linenos"> 46</span></a><span class="sd">        safe. tantivy-py does no caching of its own.</span>
-</span><span id="L-47"><a href="#L-47"><span class="linenos"> 47</span></a><span class="sd">        """</span>
-</span><span id="L-48"><a href="#L-48"><span class="linenos"> 48</span></a>
-</span><span id="L-49"><a href="#L-49"><span class="linenos"> 49</span></a>
-</span><span id="L-50"><a href="#L-50"><span class="linenos"> 50</span></a><span class="nd">@runtime_checkable</span>
-</span><span id="L-51"><a href="#L-51"><span class="linenos"> 51</span></a><span class="k">class</span><span class="w"> </span><span class="nc">FileWriter</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
-</span><span id="L-52"><a href="#L-52"><span class="linenos"> 52</span></a><span class="w">    </span><span class="sd">"""A file being written, returned by ``Directory.open_write``.</span>
-</span><span id="L-53"><a href="#L-53"><span class="linenos"> 53</span></a>
-</span><span id="L-54"><a href="#L-54"><span class="linenos"> 54</span></a><span class="sd">    The file must not become visible (to ``exists`` or ``open_read``) until</span>
-</span><span id="L-55"><a href="#L-55"><span class="linenos"> 55</span></a><span class="sd">    ``close`` returns. Index files are written once and never modified</span>
-</span><span id="L-56"><a href="#L-56"><span class="linenos"> 56</span></a><span class="sd">    afterwards.</span>
-</span><span id="L-57"><a href="#L-57"><span class="linenos"> 57</span></a>
-</span><span id="L-58"><a href="#L-58"><span class="linenos"> 58</span></a><span class="sd">    A writer may also have an ``abort()`` method, taking no arguments. If it</span>
-</span><span id="L-59"><a href="#L-59"><span class="linenos"> 59</span></a><span class="sd">    does, tantivy calls it instead of ``close`` when it abandons the file,</span>
-</span><span id="L-60"><a href="#L-60"><span class="linenos"> 60</span></a><span class="sd">    for example after an error or a failed ``write``, so the backend can</span>
-</span><span id="L-61"><a href="#L-61"><span class="linenos"> 61</span></a><span class="sd">    discard the partial data. Without one, an abandoned file is simply never</span>
-</span><span id="L-62"><a href="#L-62"><span class="linenos"> 62</span></a><span class="sd">    closed. It is not declared here, so that writers without it still match</span>
-</span><span id="L-63"><a href="#L-63"><span class="linenos"> 63</span></a><span class="sd">    this protocol.</span>
-</span><span id="L-64"><a href="#L-64"><span class="linenos"> 64</span></a><span class="sd">    """</span>
-</span><span id="L-65"><a href="#L-65"><span class="linenos"> 65</span></a>
-</span><span id="L-66"><a href="#L-66"><span class="linenos"> 66</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]:</span>
-</span><span id="L-67"><a href="#L-67"><span class="linenos"> 67</span></a><span class="w">        </span><span class="sd">"""Append all of ``data``, a chunk of at most 1 MiB.</span>
+</span><span id="L-43"><a href="#L-43"><span class="linenos"> 43</span></a>
+</span><span id="L-44"><a href="#L-44"><span class="linenos"> 44</span></a><span class="nd">@runtime_checkable</span>
+</span><span id="L-45"><a href="#L-45"><span class="linenos"> 45</span></a><span class="k">class</span><span class="w"> </span><span class="nc">FileReader</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
+</span><span id="L-46"><a href="#L-46"><span class="linenos"> 46</span></a><span class="w">    </span><span class="sd">"""An open file, returned by ``Directory.open_read``.</span>
+</span><span id="L-47"><a href="#L-47"><span class="linenos"> 47</span></a>
+</span><span id="L-48"><a href="#L-48"><span class="linenos"> 48</span></a><span class="sd">    tantivy keeps the reader for as long as it uses the file, which can be</span>
+</span><span id="L-49"><a href="#L-49"><span class="linenos"> 49</span></a><span class="sd">    after the file is deleted or its name reused: a searcher opened before a</span>
+</span><span id="L-50"><a href="#L-50"><span class="linenos"> 50</span></a><span class="sd">    merge keeps reading the segments it started with. So a reader must keep</span>
+</span><span id="L-51"><a href="#L-51"><span class="linenos"> 51</span></a><span class="sd">    returning the same bytes for its whole life, whatever happens to the</span>
+</span><span id="L-52"><a href="#L-52"><span class="linenos"> 52</span></a><span class="sd">    path. An in-memory directory can hold a reference to the immutable</span>
+</span><span id="L-53"><a href="#L-53"><span class="linenos"> 53</span></a><span class="sd">    bytes; other backends can keep a file descriptor open or pin an object</span>
+</span><span id="L-54"><a href="#L-54"><span class="linenos"> 54</span></a><span class="sd">    version.</span>
+</span><span id="L-55"><a href="#L-55"><span class="linenos"> 55</span></a><span class="sd">    """</span>
+</span><span id="L-56"><a href="#L-56"><span class="linenos"> 56</span></a>
+</span><span id="L-57"><a href="#L-57"><span class="linenos"> 57</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+</span><span id="L-58"><a href="#L-58"><span class="linenos"> 58</span></a><span class="w">        </span><span class="sd">"""Size of the file in bytes."""</span>
+</span><span id="L-59"><a href="#L-59"><span class="linenos"> 59</span></a>
+</span><span id="L-60"><a href="#L-60"><span class="linenos"> 60</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_range</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">start</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">end</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
+</span><span id="L-61"><a href="#L-61"><span class="linenos"> 61</span></a><span class="w">        </span><span class="sd">"""Bytes ``start`` to ``end`` (exclusive) of the file.</span>
+</span><span id="L-62"><a href="#L-62"><span class="linenos"> 62</span></a>
+</span><span id="L-63"><a href="#L-63"><span class="linenos"> 63</span></a><span class="sd">        Must return exactly ``end - start`` bytes. Searches make many small</span>
+</span><span id="L-64"><a href="#L-64"><span class="linenos"> 64</span></a><span class="sd">        reads, so a directory over slow storage will usually want to cache</span>
+</span><span id="L-65"><a href="#L-65"><span class="linenos"> 65</span></a><span class="sd">        them; index files never change once written, which makes caching</span>
+</span><span id="L-66"><a href="#L-66"><span class="linenos"> 66</span></a><span class="sd">        safe. tantivy-py does no caching of its own.</span>
+</span><span id="L-67"><a href="#L-67"><span class="linenos"> 67</span></a><span class="sd">        """</span>
 </span><span id="L-68"><a href="#L-68"><span class="linenos"> 68</span></a>
-</span><span id="L-69"><a href="#L-69"><span class="linenos"> 69</span></a><span class="sd">        Return None, or ``len(data)`` as a Python file object would. Anything</span>
-</span><span id="L-70"><a href="#L-70"><span class="linenos"> 70</span></a><span class="sd">        else, including a shorter count, fails the write, and with it the</span>
-</span><span id="L-71"><a href="#L-71"><span class="linenos"> 71</span></a><span class="sd">        commit; so does raising. A file with a failed write is never closed.</span>
-</span><span id="L-72"><a href="#L-72"><span class="linenos"> 72</span></a><span class="sd">        """</span>
+</span><span id="L-69"><a href="#L-69"><span class="linenos"> 69</span></a>
+</span><span id="L-70"><a href="#L-70"><span class="linenos"> 70</span></a><span class="nd">@runtime_checkable</span>
+</span><span id="L-71"><a href="#L-71"><span class="linenos"> 71</span></a><span class="k">class</span><span class="w"> </span><span class="nc">FileWriter</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
+</span><span id="L-72"><a href="#L-72"><span class="linenos"> 72</span></a><span class="w">    </span><span class="sd">"""A file being written, returned by ``Directory.open_write``.</span>
 </span><span id="L-73"><a href="#L-73"><span class="linenos"> 73</span></a>
-</span><span id="L-74"><a href="#L-74"><span class="linenos"> 74</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="L-75"><a href="#L-75"><span class="linenos"> 75</span></a><span class="w">        </span><span class="sd">"""Finish the file and make it visible. Called once."""</span>
-</span><span id="L-76"><a href="#L-76"><span class="linenos"> 76</span></a>
+</span><span id="L-74"><a href="#L-74"><span class="linenos"> 74</span></a><span class="sd">    The file must not become visible (to ``exists`` or ``open_read``) until</span>
+</span><span id="L-75"><a href="#L-75"><span class="linenos"> 75</span></a><span class="sd">    ``close`` returns. Index files are written once and never modified</span>
+</span><span id="L-76"><a href="#L-76"><span class="linenos"> 76</span></a><span class="sd">    afterwards.</span>
 </span><span id="L-77"><a href="#L-77"><span class="linenos"> 77</span></a>
-</span><span id="L-78"><a href="#L-78"><span class="linenos"> 78</span></a><span class="nd">@runtime_checkable</span>
-</span><span id="L-79"><a href="#L-79"><span class="linenos"> 79</span></a><span class="k">class</span><span class="w"> </span><span class="nc">DirectoryLock</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
-</span><span id="L-80"><a href="#L-80"><span class="linenos"> 80</span></a><span class="w">    </span><span class="sd">"""A held lock, returned by ``Directory.acquire_lock``."""</span>
-</span><span id="L-81"><a href="#L-81"><span class="linenos"> 81</span></a>
-</span><span id="L-82"><a href="#L-82"><span class="linenos"> 82</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">release</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="L-83"><a href="#L-83"><span class="linenos"> 83</span></a><span class="w">        </span><span class="sd">"""Release the lock. Called once, when tantivy no longer needs it."""</span>
-</span><span id="L-84"><a href="#L-84"><span class="linenos"> 84</span></a>
+</span><span id="L-78"><a href="#L-78"><span class="linenos"> 78</span></a><span class="sd">    A writer may also have an ``abort()`` method, taking no arguments. If it</span>
+</span><span id="L-79"><a href="#L-79"><span class="linenos"> 79</span></a><span class="sd">    does, tantivy calls it instead of ``close`` when it abandons the file,</span>
+</span><span id="L-80"><a href="#L-80"><span class="linenos"> 80</span></a><span class="sd">    for example after an error or a failed ``write``, so the backend can</span>
+</span><span id="L-81"><a href="#L-81"><span class="linenos"> 81</span></a><span class="sd">    discard the partial data. Without one, an abandoned file is simply never</span>
+</span><span id="L-82"><a href="#L-82"><span class="linenos"> 82</span></a><span class="sd">    closed. It is not declared here, so that writers without it still match</span>
+</span><span id="L-83"><a href="#L-83"><span class="linenos"> 83</span></a><span class="sd">    this protocol.</span>
+</span><span id="L-84"><a href="#L-84"><span class="linenos"> 84</span></a><span class="sd">    """</span>
 </span><span id="L-85"><a href="#L-85"><span class="linenos"> 85</span></a>
-</span><span id="L-86"><a href="#L-86"><span class="linenos"> 86</span></a><span class="nd">@runtime_checkable</span>
-</span><span id="L-87"><a href="#L-87"><span class="linenos"> 87</span></a><span class="k">class</span><span class="w"> </span><span class="nc">Directory</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
-</span><span id="L-88"><a href="#L-88"><span class="linenos"> 88</span></a><span class="w">    </span><span class="sd">"""Storage for one index."""</span>
-</span><span id="L-89"><a href="#L-89"><span class="linenos"> 89</span></a>
-</span><span id="L-90"><a href="#L-90"><span class="linenos"> 90</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileReader</span><span class="p">:</span>
-</span><span id="L-91"><a href="#L-91"><span class="linenos"> 91</span></a><span class="w">        </span><span class="sd">"""Open a file for reading. Raises FileNotFoundError if missing."""</span>
-</span><span id="L-92"><a href="#L-92"><span class="linenos"> 92</span></a>
-</span><span id="L-93"><a href="#L-93"><span class="linenos"> 93</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">exists</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-</span><span id="L-94"><a href="#L-94"><span class="linenos"> 94</span></a><span class="w">        </span><span class="sd">"""Whether the file exists."""</span>
-</span><span id="L-95"><a href="#L-95"><span class="linenos"> 95</span></a>
-</span><span id="L-96"><a href="#L-96"><span class="linenos"> 96</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">delete</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="L-97"><a href="#L-97"><span class="linenos"> 97</span></a><span class="w">        </span><span class="sd">"""Delete the file. Raises FileNotFoundError if it is missing."""</span>
-</span><span id="L-98"><a href="#L-98"><span class="linenos"> 98</span></a>
-</span><span id="L-99"><a href="#L-99"><span class="linenos"> 99</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
-</span><span id="L-100"><a href="#L-100"><span class="linenos">100</span></a><span class="w">        </span><span class="sd">"""The whole file. Raises FileNotFoundError if it is missing.</span>
-</span><span id="L-101"><a href="#L-101"><span class="linenos">101</span></a>
-</span><span id="L-102"><a href="#L-102"><span class="linenos">102</span></a><span class="sd">        Used for small metadata files such as ``meta.json``.</span>
-</span><span id="L-103"><a href="#L-103"><span class="linenos">103</span></a><span class="sd">        """</span>
-</span><span id="L-104"><a href="#L-104"><span class="linenos">104</span></a>
-</span><span id="L-105"><a href="#L-105"><span class="linenos">105</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="L-106"><a href="#L-106"><span class="linenos">106</span></a><span class="w">        </span><span class="sd">"""Replace the file's contents atomically.</span>
+</span><span id="L-86"><a href="#L-86"><span class="linenos"> 86</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]:</span>
+</span><span id="L-87"><a href="#L-87"><span class="linenos"> 87</span></a><span class="w">        </span><span class="sd">"""Append all of ``data``, a chunk of at most 1 MiB.</span>
+</span><span id="L-88"><a href="#L-88"><span class="linenos"> 88</span></a>
+</span><span id="L-89"><a href="#L-89"><span class="linenos"> 89</span></a><span class="sd">        Return None, or ``len(data)`` as a Python file object would. Anything</span>
+</span><span id="L-90"><a href="#L-90"><span class="linenos"> 90</span></a><span class="sd">        else, including a shorter count, fails the write, and with it the</span>
+</span><span id="L-91"><a href="#L-91"><span class="linenos"> 91</span></a><span class="sd">        commit; so does raising. A file with a failed write is never closed.</span>
+</span><span id="L-92"><a href="#L-92"><span class="linenos"> 92</span></a><span class="sd">        """</span>
+</span><span id="L-93"><a href="#L-93"><span class="linenos"> 93</span></a>
+</span><span id="L-94"><a href="#L-94"><span class="linenos"> 94</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="L-95"><a href="#L-95"><span class="linenos"> 95</span></a><span class="w">        </span><span class="sd">"""Finish the file and make it visible. Called at most once.</span>
+</span><span id="L-96"><a href="#L-96"><span class="linenos"> 96</span></a>
+</span><span id="L-97"><a href="#L-97"><span class="linenos"> 97</span></a><span class="sd">        If ``close`` raises, the commit fails with that error and tantivy</span>
+</span><span id="L-98"><a href="#L-98"><span class="linenos"> 98</span></a><span class="sd">        does not call ``abort``: whatever ``close`` had started (finalising a</span>
+</span><span id="L-99"><a href="#L-99"><span class="linenos"> 99</span></a><span class="sd">        multipart upload, say) is the backend's to clean up before raising.</span>
+</span><span id="L-100"><a href="#L-100"><span class="linenos">100</span></a><span class="sd">        The file must not be left visible unless it is complete.</span>
+</span><span id="L-101"><a href="#L-101"><span class="linenos">101</span></a><span class="sd">        """</span>
+</span><span id="L-102"><a href="#L-102"><span class="linenos">102</span></a>
+</span><span id="L-103"><a href="#L-103"><span class="linenos">103</span></a>
+</span><span id="L-104"><a href="#L-104"><span class="linenos">104</span></a><span class="nd">@runtime_checkable</span>
+</span><span id="L-105"><a href="#L-105"><span class="linenos">105</span></a><span class="k">class</span><span class="w"> </span><span class="nc">DirectoryLock</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
+</span><span id="L-106"><a href="#L-106"><span class="linenos">106</span></a><span class="w">    </span><span class="sd">"""A held lock, returned by ``Directory.acquire_lock``."""</span>
 </span><span id="L-107"><a href="#L-107"><span class="linenos">107</span></a>
-</span><span id="L-108"><a href="#L-108"><span class="linenos">108</span></a><span class="sd">        A concurrent ``atomic_read`` must see either the old or the new</span>
-</span><span id="L-109"><a href="#L-109"><span class="linenos">109</span></a><span class="sd">        contents, never a mix. Writing ``meta.json`` is how a commit becomes</span>
-</span><span id="L-110"><a href="#L-110"><span class="linenos">110</span></a><span class="sd">        visible.</span>
-</span><span id="L-111"><a href="#L-111"><span class="linenos">111</span></a><span class="sd">        """</span>
-</span><span id="L-112"><a href="#L-112"><span class="linenos">112</span></a>
-</span><span id="L-113"><a href="#L-113"><span class="linenos">113</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileWriter</span><span class="p">:</span>
-</span><span id="L-114"><a href="#L-114"><span class="linenos">114</span></a><span class="w">        </span><span class="sd">"""Start writing a new file.</span>
+</span><span id="L-108"><a href="#L-108"><span class="linenos">108</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">release</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="L-109"><a href="#L-109"><span class="linenos">109</span></a><span class="w">        </span><span class="sd">"""Release the lock. Called once, when tantivy no longer needs it."""</span>
+</span><span id="L-110"><a href="#L-110"><span class="linenos">110</span></a>
+</span><span id="L-111"><a href="#L-111"><span class="linenos">111</span></a>
+</span><span id="L-112"><a href="#L-112"><span class="linenos">112</span></a><span class="nd">@runtime_checkable</span>
+</span><span id="L-113"><a href="#L-113"><span class="linenos">113</span></a><span class="k">class</span><span class="w"> </span><span class="nc">Directory</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
+</span><span id="L-114"><a href="#L-114"><span class="linenos">114</span></a><span class="w">    </span><span class="sd">"""Storage for one index."""</span>
 </span><span id="L-115"><a href="#L-115"><span class="linenos">115</span></a>
-</span><span id="L-116"><a href="#L-116"><span class="linenos">116</span></a><span class="sd">        Raises FileExistsError if the file already exists. tantivy never</span>
-</span><span id="L-117"><a href="#L-117"><span class="linenos">117</span></a><span class="sd">        intends to overwrite a file, so this only happens if something else</span>
-</span><span id="L-118"><a href="#L-118"><span class="linenos">118</span></a><span class="sd">        wrote it.</span>
-</span><span id="L-119"><a href="#L-119"><span class="linenos">119</span></a><span class="sd">        """</span>
-</span><span id="L-120"><a href="#L-120"><span class="linenos">120</span></a>
-</span><span id="L-121"><a href="#L-121"><span class="linenos">121</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">acquire_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">DirectoryLock</span><span class="p">]:</span>
-</span><span id="L-122"><a href="#L-122"><span class="linenos">122</span></a><span class="w">        </span><span class="sd">"""Try to take the lock named ``path``, without waiting.</span>
-</span><span id="L-123"><a href="#L-123"><span class="linenos">123</span></a>
-</span><span id="L-124"><a href="#L-124"><span class="linenos">124</span></a><span class="sd">        Return a handle whose ``release()`` gives the lock up, or ``None`` if</span>
-</span><span id="L-125"><a href="#L-125"><span class="linenos">125</span></a><span class="sd">        someone else holds it; tantivy retries when it wants to wait. Only</span>
-</span><span id="L-126"><a href="#L-126"><span class="linenos">126</span></a><span class="sd">        one writer may hold ``.tantivy-writer.lock`` at a time, including</span>
-</span><span id="L-127"><a href="#L-127"><span class="linenos">127</span></a><span class="sd">        writers in other processes or on other machines, so a shared</span>
-</span><span id="L-128"><a href="#L-128"><span class="linenos">128</span></a><span class="sd">        directory needs a lock that works across them (for example a</span>
-</span><span id="L-129"><a href="#L-129"><span class="linenos">129</span></a><span class="sd">        conditional create in object storage).</span>
-</span><span id="L-130"><a href="#L-130"><span class="linenos">130</span></a><span class="sd">        """</span>
+</span><span id="L-116"><a href="#L-116"><span class="linenos">116</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileReader</span><span class="p">:</span>
+</span><span id="L-117"><a href="#L-117"><span class="linenos">117</span></a><span class="w">        </span><span class="sd">"""Open a file for reading. Raises FileNotFoundError if missing."""</span>
+</span><span id="L-118"><a href="#L-118"><span class="linenos">118</span></a>
+</span><span id="L-119"><a href="#L-119"><span class="linenos">119</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">exists</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+</span><span id="L-120"><a href="#L-120"><span class="linenos">120</span></a><span class="w">        </span><span class="sd">"""Whether the file exists."""</span>
+</span><span id="L-121"><a href="#L-121"><span class="linenos">121</span></a>
+</span><span id="L-122"><a href="#L-122"><span class="linenos">122</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">delete</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="L-123"><a href="#L-123"><span class="linenos">123</span></a><span class="w">        </span><span class="sd">"""Delete the file. Raises FileNotFoundError if it is missing."""</span>
+</span><span id="L-124"><a href="#L-124"><span class="linenos">124</span></a>
+</span><span id="L-125"><a href="#L-125"><span class="linenos">125</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
+</span><span id="L-126"><a href="#L-126"><span class="linenos">126</span></a><span class="w">        </span><span class="sd">"""The whole file. Raises FileNotFoundError if it is missing.</span>
+</span><span id="L-127"><a href="#L-127"><span class="linenos">127</span></a>
+</span><span id="L-128"><a href="#L-128"><span class="linenos">128</span></a><span class="sd">        Used for small metadata files such as ``meta.json``.</span>
+</span><span id="L-129"><a href="#L-129"><span class="linenos">129</span></a><span class="sd">        """</span>
+</span><span id="L-130"><a href="#L-130"><span class="linenos">130</span></a>
+</span><span id="L-131"><a href="#L-131"><span class="linenos">131</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="L-132"><a href="#L-132"><span class="linenos">132</span></a><span class="w">        </span><span class="sd">"""Replace the file's contents atomically.</span>
+</span><span id="L-133"><a href="#L-133"><span class="linenos">133</span></a>
+</span><span id="L-134"><a href="#L-134"><span class="linenos">134</span></a><span class="sd">        A concurrent ``atomic_read`` must see either the old or the new</span>
+</span><span id="L-135"><a href="#L-135"><span class="linenos">135</span></a><span class="sd">        contents, never a mix. Writing ``meta.json`` is how a commit becomes</span>
+</span><span id="L-136"><a href="#L-136"><span class="linenos">136</span></a><span class="sd">        visible.</span>
+</span><span id="L-137"><a href="#L-137"><span class="linenos">137</span></a><span class="sd">        """</span>
+</span><span id="L-138"><a href="#L-138"><span class="linenos">138</span></a>
+</span><span id="L-139"><a href="#L-139"><span class="linenos">139</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileWriter</span><span class="p">:</span>
+</span><span id="L-140"><a href="#L-140"><span class="linenos">140</span></a><span class="w">        </span><span class="sd">"""Start writing a new file.</span>
+</span><span id="L-141"><a href="#L-141"><span class="linenos">141</span></a>
+</span><span id="L-142"><a href="#L-142"><span class="linenos">142</span></a><span class="sd">        Raises FileExistsError if the file already exists. tantivy never</span>
+</span><span id="L-143"><a href="#L-143"><span class="linenos">143</span></a><span class="sd">        intends to overwrite a file, so this only happens if something else</span>
+</span><span id="L-144"><a href="#L-144"><span class="linenos">144</span></a><span class="sd">        wrote it.</span>
+</span><span id="L-145"><a href="#L-145"><span class="linenos">145</span></a><span class="sd">        """</span>
+</span><span id="L-146"><a href="#L-146"><span class="linenos">146</span></a>
+</span><span id="L-147"><a href="#L-147"><span class="linenos">147</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">acquire_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">DirectoryLock</span><span class="p">]:</span>
+</span><span id="L-148"><a href="#L-148"><span class="linenos">148</span></a><span class="w">        </span><span class="sd">"""Try to take the lock named ``path``, without waiting.</span>
+</span><span id="L-149"><a href="#L-149"><span class="linenos">149</span></a>
+</span><span id="L-150"><a href="#L-150"><span class="linenos">150</span></a><span class="sd">        Return a handle whose ``release()`` gives the lock up, or ``None`` if</span>
+</span><span id="L-151"><a href="#L-151"><span class="linenos">151</span></a><span class="sd">        someone else holds it; tantivy retries when it wants to wait. Only</span>
+</span><span id="L-152"><a href="#L-152"><span class="linenos">152</span></a><span class="sd">        one writer may hold ``.tantivy-writer.lock`` at a time, including</span>
+</span><span id="L-153"><a href="#L-153"><span class="linenos">153</span></a><span class="sd">        writers in other processes or on other machines, so a shared</span>
+</span><span id="L-154"><a href="#L-154"><span class="linenos">154</span></a><span class="sd">        directory needs a lock that works across them (for example a</span>
+</span><span id="L-155"><a href="#L-155"><span class="linenos">155</span></a><span class="sd">        conditional create in object storage).</span>
+</span><span id="L-156"><a href="#L-156"><span class="linenos">156</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
@@ -179,51 +227,51 @@ they must be thread-safe.</p>
 
     </div>
     <a class="headerlink" href="#Directory"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory-87"><a href="#Directory-87"><span class="linenos"> 87</span></a><span class="nd">@runtime_checkable</span>
-</span><span id="Directory-88"><a href="#Directory-88"><span class="linenos"> 88</span></a><span class="k">class</span><span class="w"> </span><span class="nc">Directory</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
-</span><span id="Directory-89"><a href="#Directory-89"><span class="linenos"> 89</span></a><span class="w">    </span><span class="sd">"""Storage for one index."""</span>
-</span><span id="Directory-90"><a href="#Directory-90"><span class="linenos"> 90</span></a>
-</span><span id="Directory-91"><a href="#Directory-91"><span class="linenos"> 91</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileReader</span><span class="p">:</span>
-</span><span id="Directory-92"><a href="#Directory-92"><span class="linenos"> 92</span></a><span class="w">        </span><span class="sd">"""Open a file for reading. Raises FileNotFoundError if missing."""</span>
-</span><span id="Directory-93"><a href="#Directory-93"><span class="linenos"> 93</span></a>
-</span><span id="Directory-94"><a href="#Directory-94"><span class="linenos"> 94</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">exists</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-</span><span id="Directory-95"><a href="#Directory-95"><span class="linenos"> 95</span></a><span class="w">        </span><span class="sd">"""Whether the file exists."""</span>
-</span><span id="Directory-96"><a href="#Directory-96"><span class="linenos"> 96</span></a>
-</span><span id="Directory-97"><a href="#Directory-97"><span class="linenos"> 97</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">delete</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="Directory-98"><a href="#Directory-98"><span class="linenos"> 98</span></a><span class="w">        </span><span class="sd">"""Delete the file. Raises FileNotFoundError if it is missing."""</span>
-</span><span id="Directory-99"><a href="#Directory-99"><span class="linenos"> 99</span></a>
-</span><span id="Directory-100"><a href="#Directory-100"><span class="linenos">100</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
-</span><span id="Directory-101"><a href="#Directory-101"><span class="linenos">101</span></a><span class="w">        </span><span class="sd">"""The whole file. Raises FileNotFoundError if it is missing.</span>
-</span><span id="Directory-102"><a href="#Directory-102"><span class="linenos">102</span></a>
-</span><span id="Directory-103"><a href="#Directory-103"><span class="linenos">103</span></a><span class="sd">        Used for small metadata files such as ``meta.json``.</span>
-</span><span id="Directory-104"><a href="#Directory-104"><span class="linenos">104</span></a><span class="sd">        """</span>
-</span><span id="Directory-105"><a href="#Directory-105"><span class="linenos">105</span></a>
-</span><span id="Directory-106"><a href="#Directory-106"><span class="linenos">106</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="Directory-107"><a href="#Directory-107"><span class="linenos">107</span></a><span class="w">        </span><span class="sd">"""Replace the file's contents atomically.</span>
-</span><span id="Directory-108"><a href="#Directory-108"><span class="linenos">108</span></a>
-</span><span id="Directory-109"><a href="#Directory-109"><span class="linenos">109</span></a><span class="sd">        A concurrent ``atomic_read`` must see either the old or the new</span>
-</span><span id="Directory-110"><a href="#Directory-110"><span class="linenos">110</span></a><span class="sd">        contents, never a mix. Writing ``meta.json`` is how a commit becomes</span>
-</span><span id="Directory-111"><a href="#Directory-111"><span class="linenos">111</span></a><span class="sd">        visible.</span>
-</span><span id="Directory-112"><a href="#Directory-112"><span class="linenos">112</span></a><span class="sd">        """</span>
-</span><span id="Directory-113"><a href="#Directory-113"><span class="linenos">113</span></a>
-</span><span id="Directory-114"><a href="#Directory-114"><span class="linenos">114</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileWriter</span><span class="p">:</span>
-</span><span id="Directory-115"><a href="#Directory-115"><span class="linenos">115</span></a><span class="w">        </span><span class="sd">"""Start writing a new file.</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory-113"><a href="#Directory-113"><span class="linenos">113</span></a><span class="nd">@runtime_checkable</span>
+</span><span id="Directory-114"><a href="#Directory-114"><span class="linenos">114</span></a><span class="k">class</span><span class="w"> </span><span class="nc">Directory</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
+</span><span id="Directory-115"><a href="#Directory-115"><span class="linenos">115</span></a><span class="w">    </span><span class="sd">"""Storage for one index."""</span>
 </span><span id="Directory-116"><a href="#Directory-116"><span class="linenos">116</span></a>
-</span><span id="Directory-117"><a href="#Directory-117"><span class="linenos">117</span></a><span class="sd">        Raises FileExistsError if the file already exists. tantivy never</span>
-</span><span id="Directory-118"><a href="#Directory-118"><span class="linenos">118</span></a><span class="sd">        intends to overwrite a file, so this only happens if something else</span>
-</span><span id="Directory-119"><a href="#Directory-119"><span class="linenos">119</span></a><span class="sd">        wrote it.</span>
-</span><span id="Directory-120"><a href="#Directory-120"><span class="linenos">120</span></a><span class="sd">        """</span>
-</span><span id="Directory-121"><a href="#Directory-121"><span class="linenos">121</span></a>
-</span><span id="Directory-122"><a href="#Directory-122"><span class="linenos">122</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">acquire_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">DirectoryLock</span><span class="p">]:</span>
-</span><span id="Directory-123"><a href="#Directory-123"><span class="linenos">123</span></a><span class="w">        </span><span class="sd">"""Try to take the lock named ``path``, without waiting.</span>
-</span><span id="Directory-124"><a href="#Directory-124"><span class="linenos">124</span></a>
-</span><span id="Directory-125"><a href="#Directory-125"><span class="linenos">125</span></a><span class="sd">        Return a handle whose ``release()`` gives the lock up, or ``None`` if</span>
-</span><span id="Directory-126"><a href="#Directory-126"><span class="linenos">126</span></a><span class="sd">        someone else holds it; tantivy retries when it wants to wait. Only</span>
-</span><span id="Directory-127"><a href="#Directory-127"><span class="linenos">127</span></a><span class="sd">        one writer may hold ``.tantivy-writer.lock`` at a time, including</span>
-</span><span id="Directory-128"><a href="#Directory-128"><span class="linenos">128</span></a><span class="sd">        writers in other processes or on other machines, so a shared</span>
-</span><span id="Directory-129"><a href="#Directory-129"><span class="linenos">129</span></a><span class="sd">        directory needs a lock that works across them (for example a</span>
-</span><span id="Directory-130"><a href="#Directory-130"><span class="linenos">130</span></a><span class="sd">        conditional create in object storage).</span>
-</span><span id="Directory-131"><a href="#Directory-131"><span class="linenos">131</span></a><span class="sd">        """</span>
+</span><span id="Directory-117"><a href="#Directory-117"><span class="linenos">117</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileReader</span><span class="p">:</span>
+</span><span id="Directory-118"><a href="#Directory-118"><span class="linenos">118</span></a><span class="w">        </span><span class="sd">"""Open a file for reading. Raises FileNotFoundError if missing."""</span>
+</span><span id="Directory-119"><a href="#Directory-119"><span class="linenos">119</span></a>
+</span><span id="Directory-120"><a href="#Directory-120"><span class="linenos">120</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">exists</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+</span><span id="Directory-121"><a href="#Directory-121"><span class="linenos">121</span></a><span class="w">        </span><span class="sd">"""Whether the file exists."""</span>
+</span><span id="Directory-122"><a href="#Directory-122"><span class="linenos">122</span></a>
+</span><span id="Directory-123"><a href="#Directory-123"><span class="linenos">123</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">delete</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="Directory-124"><a href="#Directory-124"><span class="linenos">124</span></a><span class="w">        </span><span class="sd">"""Delete the file. Raises FileNotFoundError if it is missing."""</span>
+</span><span id="Directory-125"><a href="#Directory-125"><span class="linenos">125</span></a>
+</span><span id="Directory-126"><a href="#Directory-126"><span class="linenos">126</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
+</span><span id="Directory-127"><a href="#Directory-127"><span class="linenos">127</span></a><span class="w">        </span><span class="sd">"""The whole file. Raises FileNotFoundError if it is missing.</span>
+</span><span id="Directory-128"><a href="#Directory-128"><span class="linenos">128</span></a>
+</span><span id="Directory-129"><a href="#Directory-129"><span class="linenos">129</span></a><span class="sd">        Used for small metadata files such as ``meta.json``.</span>
+</span><span id="Directory-130"><a href="#Directory-130"><span class="linenos">130</span></a><span class="sd">        """</span>
+</span><span id="Directory-131"><a href="#Directory-131"><span class="linenos">131</span></a>
+</span><span id="Directory-132"><a href="#Directory-132"><span class="linenos">132</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="Directory-133"><a href="#Directory-133"><span class="linenos">133</span></a><span class="w">        </span><span class="sd">"""Replace the file's contents atomically.</span>
+</span><span id="Directory-134"><a href="#Directory-134"><span class="linenos">134</span></a>
+</span><span id="Directory-135"><a href="#Directory-135"><span class="linenos">135</span></a><span class="sd">        A concurrent ``atomic_read`` must see either the old or the new</span>
+</span><span id="Directory-136"><a href="#Directory-136"><span class="linenos">136</span></a><span class="sd">        contents, never a mix. Writing ``meta.json`` is how a commit becomes</span>
+</span><span id="Directory-137"><a href="#Directory-137"><span class="linenos">137</span></a><span class="sd">        visible.</span>
+</span><span id="Directory-138"><a href="#Directory-138"><span class="linenos">138</span></a><span class="sd">        """</span>
+</span><span id="Directory-139"><a href="#Directory-139"><span class="linenos">139</span></a>
+</span><span id="Directory-140"><a href="#Directory-140"><span class="linenos">140</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileWriter</span><span class="p">:</span>
+</span><span id="Directory-141"><a href="#Directory-141"><span class="linenos">141</span></a><span class="w">        </span><span class="sd">"""Start writing a new file.</span>
+</span><span id="Directory-142"><a href="#Directory-142"><span class="linenos">142</span></a>
+</span><span id="Directory-143"><a href="#Directory-143"><span class="linenos">143</span></a><span class="sd">        Raises FileExistsError if the file already exists. tantivy never</span>
+</span><span id="Directory-144"><a href="#Directory-144"><span class="linenos">144</span></a><span class="sd">        intends to overwrite a file, so this only happens if something else</span>
+</span><span id="Directory-145"><a href="#Directory-145"><span class="linenos">145</span></a><span class="sd">        wrote it.</span>
+</span><span id="Directory-146"><a href="#Directory-146"><span class="linenos">146</span></a><span class="sd">        """</span>
+</span><span id="Directory-147"><a href="#Directory-147"><span class="linenos">147</span></a>
+</span><span id="Directory-148"><a href="#Directory-148"><span class="linenos">148</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">acquire_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">DirectoryLock</span><span class="p">]:</span>
+</span><span id="Directory-149"><a href="#Directory-149"><span class="linenos">149</span></a><span class="w">        </span><span class="sd">"""Try to take the lock named ``path``, without waiting.</span>
+</span><span id="Directory-150"><a href="#Directory-150"><span class="linenos">150</span></a>
+</span><span id="Directory-151"><a href="#Directory-151"><span class="linenos">151</span></a><span class="sd">        Return a handle whose ``release()`` gives the lock up, or ``None`` if</span>
+</span><span id="Directory-152"><a href="#Directory-152"><span class="linenos">152</span></a><span class="sd">        someone else holds it; tantivy retries when it wants to wait. Only</span>
+</span><span id="Directory-153"><a href="#Directory-153"><span class="linenos">153</span></a><span class="sd">        one writer may hold ``.tantivy-writer.lock`` at a time, including</span>
+</span><span id="Directory-154"><a href="#Directory-154"><span class="linenos">154</span></a><span class="sd">        writers in other processes or on other machines, so a shared</span>
+</span><span id="Directory-155"><a href="#Directory-155"><span class="linenos">155</span></a><span class="sd">        directory needs a lock that works across them (for example a</span>
+</span><span id="Directory-156"><a href="#Directory-156"><span class="linenos">156</span></a><span class="sd">        conditional create in object storage).</span>
+</span><span id="Directory-157"><a href="#Directory-157"><span class="linenos">157</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
@@ -285,16 +333,16 @@ they must be thread-safe.</p>
 
     </div>
     <a class="headerlink" href="#Directory.acquire_lock"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.acquire_lock-122"><a href="#Directory.acquire_lock-122"><span class="linenos">122</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">acquire_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">DirectoryLock</span><span class="p">]:</span>
-</span><span id="Directory.acquire_lock-123"><a href="#Directory.acquire_lock-123"><span class="linenos">123</span></a><span class="w">        </span><span class="sd">"""Try to take the lock named ``path``, without waiting.</span>
-</span><span id="Directory.acquire_lock-124"><a href="#Directory.acquire_lock-124"><span class="linenos">124</span></a>
-</span><span id="Directory.acquire_lock-125"><a href="#Directory.acquire_lock-125"><span class="linenos">125</span></a><span class="sd">        Return a handle whose ``release()`` gives the lock up, or ``None`` if</span>
-</span><span id="Directory.acquire_lock-126"><a href="#Directory.acquire_lock-126"><span class="linenos">126</span></a><span class="sd">        someone else holds it; tantivy retries when it wants to wait. Only</span>
-</span><span id="Directory.acquire_lock-127"><a href="#Directory.acquire_lock-127"><span class="linenos">127</span></a><span class="sd">        one writer may hold ``.tantivy-writer.lock`` at a time, including</span>
-</span><span id="Directory.acquire_lock-128"><a href="#Directory.acquire_lock-128"><span class="linenos">128</span></a><span class="sd">        writers in other processes or on other machines, so a shared</span>
-</span><span id="Directory.acquire_lock-129"><a href="#Directory.acquire_lock-129"><span class="linenos">129</span></a><span class="sd">        directory needs a lock that works across them (for example a</span>
-</span><span id="Directory.acquire_lock-130"><a href="#Directory.acquire_lock-130"><span class="linenos">130</span></a><span class="sd">        conditional create in object storage).</span>
-</span><span id="Directory.acquire_lock-131"><a href="#Directory.acquire_lock-131"><span class="linenos">131</span></a><span class="sd">        """</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.acquire_lock-148"><a href="#Directory.acquire_lock-148"><span class="linenos">148</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">acquire_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">DirectoryLock</span><span class="p">]:</span>
+</span><span id="Directory.acquire_lock-149"><a href="#Directory.acquire_lock-149"><span class="linenos">149</span></a><span class="w">        </span><span class="sd">"""Try to take the lock named ``path``, without waiting.</span>
+</span><span id="Directory.acquire_lock-150"><a href="#Directory.acquire_lock-150"><span class="linenos">150</span></a>
+</span><span id="Directory.acquire_lock-151"><a href="#Directory.acquire_lock-151"><span class="linenos">151</span></a><span class="sd">        Return a handle whose ``release()`` gives the lock up, or ``None`` if</span>
+</span><span id="Directory.acquire_lock-152"><a href="#Directory.acquire_lock-152"><span class="linenos">152</span></a><span class="sd">        someone else holds it; tantivy retries when it wants to wait. Only</span>
+</span><span id="Directory.acquire_lock-153"><a href="#Directory.acquire_lock-153"><span class="linenos">153</span></a><span class="sd">        one writer may hold ``.tantivy-writer.lock`` at a time, including</span>
+</span><span id="Directory.acquire_lock-154"><a href="#Directory.acquire_lock-154"><span class="linenos">154</span></a><span class="sd">        writers in other processes or on other machines, so a shared</span>
+</span><span id="Directory.acquire_lock-155"><a href="#Directory.acquire_lock-155"><span class="linenos">155</span></a><span class="sd">        directory needs a lock that works across them (for example a</span>
+</span><span id="Directory.acquire_lock-156"><a href="#Directory.acquire_lock-156"><span class="linenos">156</span></a><span class="sd">        conditional create in object storage).</span>
+</span><span id="Directory.acquire_lock-157"><a href="#Directory.acquire_lock-157"><span class="linenos">157</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
@@ -321,11 +369,11 @@ conditional create in object storage).</p>
 
     </div>
     <a class="headerlink" href="#Directory.atomic_read"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.atomic_read-100"><a href="#Directory.atomic_read-100"><span class="linenos">100</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
-</span><span id="Directory.atomic_read-101"><a href="#Directory.atomic_read-101"><span class="linenos">101</span></a><span class="w">        </span><span class="sd">"""The whole file. Raises FileNotFoundError if it is missing.</span>
-</span><span id="Directory.atomic_read-102"><a href="#Directory.atomic_read-102"><span class="linenos">102</span></a>
-</span><span id="Directory.atomic_read-103"><a href="#Directory.atomic_read-103"><span class="linenos">103</span></a><span class="sd">        Used for small metadata files such as ``meta.json``.</span>
-</span><span id="Directory.atomic_read-104"><a href="#Directory.atomic_read-104"><span class="linenos">104</span></a><span class="sd">        """</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.atomic_read-126"><a href="#Directory.atomic_read-126"><span class="linenos">126</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
+</span><span id="Directory.atomic_read-127"><a href="#Directory.atomic_read-127"><span class="linenos">127</span></a><span class="w">        </span><span class="sd">"""The whole file. Raises FileNotFoundError if it is missing.</span>
+</span><span id="Directory.atomic_read-128"><a href="#Directory.atomic_read-128"><span class="linenos">128</span></a>
+</span><span id="Directory.atomic_read-129"><a href="#Directory.atomic_read-129"><span class="linenos">129</span></a><span class="sd">        Used for small metadata files such as ``meta.json``.</span>
+</span><span id="Directory.atomic_read-130"><a href="#Directory.atomic_read-130"><span class="linenos">130</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
@@ -347,13 +395,13 @@ conditional create in object storage).</p>
 
     </div>
     <a class="headerlink" href="#Directory.atomic_write"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.atomic_write-106"><a href="#Directory.atomic_write-106"><span class="linenos">106</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="Directory.atomic_write-107"><a href="#Directory.atomic_write-107"><span class="linenos">107</span></a><span class="w">        </span><span class="sd">"""Replace the file's contents atomically.</span>
-</span><span id="Directory.atomic_write-108"><a href="#Directory.atomic_write-108"><span class="linenos">108</span></a>
-</span><span id="Directory.atomic_write-109"><a href="#Directory.atomic_write-109"><span class="linenos">109</span></a><span class="sd">        A concurrent ``atomic_read`` must see either the old or the new</span>
-</span><span id="Directory.atomic_write-110"><a href="#Directory.atomic_write-110"><span class="linenos">110</span></a><span class="sd">        contents, never a mix. Writing ``meta.json`` is how a commit becomes</span>
-</span><span id="Directory.atomic_write-111"><a href="#Directory.atomic_write-111"><span class="linenos">111</span></a><span class="sd">        visible.</span>
-</span><span id="Directory.atomic_write-112"><a href="#Directory.atomic_write-112"><span class="linenos">112</span></a><span class="sd">        """</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.atomic_write-132"><a href="#Directory.atomic_write-132"><span class="linenos">132</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">atomic_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="Directory.atomic_write-133"><a href="#Directory.atomic_write-133"><span class="linenos">133</span></a><span class="w">        </span><span class="sd">"""Replace the file's contents atomically.</span>
+</span><span id="Directory.atomic_write-134"><a href="#Directory.atomic_write-134"><span class="linenos">134</span></a>
+</span><span id="Directory.atomic_write-135"><a href="#Directory.atomic_write-135"><span class="linenos">135</span></a><span class="sd">        A concurrent ``atomic_read`` must see either the old or the new</span>
+</span><span id="Directory.atomic_write-136"><a href="#Directory.atomic_write-136"><span class="linenos">136</span></a><span class="sd">        contents, never a mix. Writing ``meta.json`` is how a commit becomes</span>
+</span><span id="Directory.atomic_write-137"><a href="#Directory.atomic_write-137"><span class="linenos">137</span></a><span class="sd">        visible.</span>
+</span><span id="Directory.atomic_write-138"><a href="#Directory.atomic_write-138"><span class="linenos">138</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
@@ -377,8 +425,8 @@ visible.</p>
 
     </div>
     <a class="headerlink" href="#Directory.delete"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.delete-97"><a href="#Directory.delete-97"><span class="linenos">97</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">delete</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="Directory.delete-98"><a href="#Directory.delete-98"><span class="linenos">98</span></a><span class="w">        </span><span class="sd">"""Delete the file. Raises FileNotFoundError if it is missing."""</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.delete-123"><a href="#Directory.delete-123"><span class="linenos">123</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">delete</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="Directory.delete-124"><a href="#Directory.delete-124"><span class="linenos">124</span></a><span class="w">        </span><span class="sd">"""Delete the file. Raises FileNotFoundError if it is missing."""</span>
 </span></pre></div>
 
 
@@ -398,8 +446,8 @@ visible.</p>
 
     </div>
     <a class="headerlink" href="#Directory.exists"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.exists-94"><a href="#Directory.exists-94"><span class="linenos">94</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">exists</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-</span><span id="Directory.exists-95"><a href="#Directory.exists-95"><span class="linenos">95</span></a><span class="w">        </span><span class="sd">"""Whether the file exists."""</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.exists-120"><a href="#Directory.exists-120"><span class="linenos">120</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">exists</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+</span><span id="Directory.exists-121"><a href="#Directory.exists-121"><span class="linenos">121</span></a><span class="w">        </span><span class="sd">"""Whether the file exists."""</span>
 </span></pre></div>
 
 
@@ -419,8 +467,8 @@ visible.</p>
 
     </div>
     <a class="headerlink" href="#Directory.open_read"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.open_read-91"><a href="#Directory.open_read-91"><span class="linenos">91</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileReader</span><span class="p">:</span>
-</span><span id="Directory.open_read-92"><a href="#Directory.open_read-92"><span class="linenos">92</span></a><span class="w">        </span><span class="sd">"""Open a file for reading. Raises FileNotFoundError if missing."""</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.open_read-117"><a href="#Directory.open_read-117"><span class="linenos">117</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileReader</span><span class="p">:</span>
+</span><span id="Directory.open_read-118"><a href="#Directory.open_read-118"><span class="linenos">118</span></a><span class="w">        </span><span class="sd">"""Open a file for reading. Raises FileNotFoundError if missing."""</span>
 </span></pre></div>
 
 
@@ -440,13 +488,13 @@ visible.</p>
 
     </div>
     <a class="headerlink" href="#Directory.open_write"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.open_write-114"><a href="#Directory.open_write-114"><span class="linenos">114</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileWriter</span><span class="p">:</span>
-</span><span id="Directory.open_write-115"><a href="#Directory.open_write-115"><span class="linenos">115</span></a><span class="w">        </span><span class="sd">"""Start writing a new file.</span>
-</span><span id="Directory.open_write-116"><a href="#Directory.open_write-116"><span class="linenos">116</span></a>
-</span><span id="Directory.open_write-117"><a href="#Directory.open_write-117"><span class="linenos">117</span></a><span class="sd">        Raises FileExistsError if the file already exists. tantivy never</span>
-</span><span id="Directory.open_write-118"><a href="#Directory.open_write-118"><span class="linenos">118</span></a><span class="sd">        intends to overwrite a file, so this only happens if something else</span>
-</span><span id="Directory.open_write-119"><a href="#Directory.open_write-119"><span class="linenos">119</span></a><span class="sd">        wrote it.</span>
-</span><span id="Directory.open_write-120"><a href="#Directory.open_write-120"><span class="linenos">120</span></a><span class="sd">        """</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="Directory.open_write-140"><a href="#Directory.open_write-140"><span class="linenos">140</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">FileWriter</span><span class="p">:</span>
+</span><span id="Directory.open_write-141"><a href="#Directory.open_write-141"><span class="linenos">141</span></a><span class="w">        </span><span class="sd">"""Start writing a new file.</span>
+</span><span id="Directory.open_write-142"><a href="#Directory.open_write-142"><span class="linenos">142</span></a>
+</span><span id="Directory.open_write-143"><a href="#Directory.open_write-143"><span class="linenos">143</span></a><span class="sd">        Raises FileExistsError if the file already exists. tantivy never</span>
+</span><span id="Directory.open_write-144"><a href="#Directory.open_write-144"><span class="linenos">144</span></a><span class="sd">        intends to overwrite a file, so this only happens if something else</span>
+</span><span id="Directory.open_write-145"><a href="#Directory.open_write-145"><span class="linenos">145</span></a><span class="sd">        wrote it.</span>
+</span><span id="Directory.open_write-146"><a href="#Directory.open_write-146"><span class="linenos">146</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
@@ -477,12 +525,12 @@ wrote it.</p>
 
     </div>
     <a class="headerlink" href="#DirectoryLock"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="DirectoryLock-79"><a href="#DirectoryLock-79"><span class="linenos">79</span></a><span class="nd">@runtime_checkable</span>
-</span><span id="DirectoryLock-80"><a href="#DirectoryLock-80"><span class="linenos">80</span></a><span class="k">class</span><span class="w"> </span><span class="nc">DirectoryLock</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
-</span><span id="DirectoryLock-81"><a href="#DirectoryLock-81"><span class="linenos">81</span></a><span class="w">    </span><span class="sd">"""A held lock, returned by ``Directory.acquire_lock``."""</span>
-</span><span id="DirectoryLock-82"><a href="#DirectoryLock-82"><span class="linenos">82</span></a>
-</span><span id="DirectoryLock-83"><a href="#DirectoryLock-83"><span class="linenos">83</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">release</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="DirectoryLock-84"><a href="#DirectoryLock-84"><span class="linenos">84</span></a><span class="w">        </span><span class="sd">"""Release the lock. Called once, when tantivy no longer needs it."""</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="DirectoryLock-105"><a href="#DirectoryLock-105"><span class="linenos">105</span></a><span class="nd">@runtime_checkable</span>
+</span><span id="DirectoryLock-106"><a href="#DirectoryLock-106"><span class="linenos">106</span></a><span class="k">class</span><span class="w"> </span><span class="nc">DirectoryLock</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
+</span><span id="DirectoryLock-107"><a href="#DirectoryLock-107"><span class="linenos">107</span></a><span class="w">    </span><span class="sd">"""A held lock, returned by ``Directory.acquire_lock``."""</span>
+</span><span id="DirectoryLock-108"><a href="#DirectoryLock-108"><span class="linenos">108</span></a>
+</span><span id="DirectoryLock-109"><a href="#DirectoryLock-109"><span class="linenos">109</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">release</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="DirectoryLock-110"><a href="#DirectoryLock-110"><span class="linenos">110</span></a><span class="w">        </span><span class="sd">"""Release the lock. Called once, when tantivy no longer needs it."""</span>
 </span></pre></div>
 
 
@@ -544,8 +592,8 @@ wrote it.</p>
 
     </div>
     <a class="headerlink" href="#DirectoryLock.release"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="DirectoryLock.release-83"><a href="#DirectoryLock.release-83"><span class="linenos">83</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">release</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="DirectoryLock.release-84"><a href="#DirectoryLock.release-84"><span class="linenos">84</span></a><span class="w">        </span><span class="sd">"""Release the lock. Called once, when tantivy no longer needs it."""</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="DirectoryLock.release-109"><a href="#DirectoryLock.release-109"><span class="linenos">109</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">release</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="DirectoryLock.release-110"><a href="#DirectoryLock.release-110"><span class="linenos">110</span></a><span class="w">        </span><span class="sd">"""Release the lock. Called once, when tantivy no longer needs it."""</span>
 </span></pre></div>
 
 
@@ -572,30 +620,30 @@ wrote it.</p>
 
     </div>
     <a class="headerlink" href="#FileReader"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="FileReader-25"><a href="#FileReader-25"><span class="linenos">25</span></a><span class="nd">@runtime_checkable</span>
-</span><span id="FileReader-26"><a href="#FileReader-26"><span class="linenos">26</span></a><span class="k">class</span><span class="w"> </span><span class="nc">FileReader</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
-</span><span id="FileReader-27"><a href="#FileReader-27"><span class="linenos">27</span></a><span class="w">    </span><span class="sd">"""An open file, returned by ``Directory.open_read``.</span>
-</span><span id="FileReader-28"><a href="#FileReader-28"><span class="linenos">28</span></a>
-</span><span id="FileReader-29"><a href="#FileReader-29"><span class="linenos">29</span></a><span class="sd">    tantivy keeps the reader for as long as it uses the file, which can be</span>
-</span><span id="FileReader-30"><a href="#FileReader-30"><span class="linenos">30</span></a><span class="sd">    after the file is deleted or its name reused: a searcher opened before a</span>
-</span><span id="FileReader-31"><a href="#FileReader-31"><span class="linenos">31</span></a><span class="sd">    merge keeps reading the segments it started with. So a reader must keep</span>
-</span><span id="FileReader-32"><a href="#FileReader-32"><span class="linenos">32</span></a><span class="sd">    returning the same bytes for its whole life, whatever happens to the</span>
-</span><span id="FileReader-33"><a href="#FileReader-33"><span class="linenos">33</span></a><span class="sd">    path. An in-memory directory can hold a reference to the immutable</span>
-</span><span id="FileReader-34"><a href="#FileReader-34"><span class="linenos">34</span></a><span class="sd">    bytes; other backends can keep a file descriptor open or pin an object</span>
-</span><span id="FileReader-35"><a href="#FileReader-35"><span class="linenos">35</span></a><span class="sd">    version.</span>
-</span><span id="FileReader-36"><a href="#FileReader-36"><span class="linenos">36</span></a><span class="sd">    """</span>
-</span><span id="FileReader-37"><a href="#FileReader-37"><span class="linenos">37</span></a>
-</span><span id="FileReader-38"><a href="#FileReader-38"><span class="linenos">38</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-</span><span id="FileReader-39"><a href="#FileReader-39"><span class="linenos">39</span></a><span class="w">        </span><span class="sd">"""Size of the file in bytes."""</span>
-</span><span id="FileReader-40"><a href="#FileReader-40"><span class="linenos">40</span></a>
-</span><span id="FileReader-41"><a href="#FileReader-41"><span class="linenos">41</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_range</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">start</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">end</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
-</span><span id="FileReader-42"><a href="#FileReader-42"><span class="linenos">42</span></a><span class="w">        </span><span class="sd">"""Bytes ``start`` to ``end`` (exclusive) of the file.</span>
-</span><span id="FileReader-43"><a href="#FileReader-43"><span class="linenos">43</span></a>
-</span><span id="FileReader-44"><a href="#FileReader-44"><span class="linenos">44</span></a><span class="sd">        Must return exactly ``end - start`` bytes. Searches make many small</span>
-</span><span id="FileReader-45"><a href="#FileReader-45"><span class="linenos">45</span></a><span class="sd">        reads, so a directory over slow storage will usually want to cache</span>
-</span><span id="FileReader-46"><a href="#FileReader-46"><span class="linenos">46</span></a><span class="sd">        them; index files never change once written, which makes caching</span>
-</span><span id="FileReader-47"><a href="#FileReader-47"><span class="linenos">47</span></a><span class="sd">        safe. tantivy-py does no caching of its own.</span>
-</span><span id="FileReader-48"><a href="#FileReader-48"><span class="linenos">48</span></a><span class="sd">        """</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="FileReader-45"><a href="#FileReader-45"><span class="linenos">45</span></a><span class="nd">@runtime_checkable</span>
+</span><span id="FileReader-46"><a href="#FileReader-46"><span class="linenos">46</span></a><span class="k">class</span><span class="w"> </span><span class="nc">FileReader</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
+</span><span id="FileReader-47"><a href="#FileReader-47"><span class="linenos">47</span></a><span class="w">    </span><span class="sd">"""An open file, returned by ``Directory.open_read``.</span>
+</span><span id="FileReader-48"><a href="#FileReader-48"><span class="linenos">48</span></a>
+</span><span id="FileReader-49"><a href="#FileReader-49"><span class="linenos">49</span></a><span class="sd">    tantivy keeps the reader for as long as it uses the file, which can be</span>
+</span><span id="FileReader-50"><a href="#FileReader-50"><span class="linenos">50</span></a><span class="sd">    after the file is deleted or its name reused: a searcher opened before a</span>
+</span><span id="FileReader-51"><a href="#FileReader-51"><span class="linenos">51</span></a><span class="sd">    merge keeps reading the segments it started with. So a reader must keep</span>
+</span><span id="FileReader-52"><a href="#FileReader-52"><span class="linenos">52</span></a><span class="sd">    returning the same bytes for its whole life, whatever happens to the</span>
+</span><span id="FileReader-53"><a href="#FileReader-53"><span class="linenos">53</span></a><span class="sd">    path. An in-memory directory can hold a reference to the immutable</span>
+</span><span id="FileReader-54"><a href="#FileReader-54"><span class="linenos">54</span></a><span class="sd">    bytes; other backends can keep a file descriptor open or pin an object</span>
+</span><span id="FileReader-55"><a href="#FileReader-55"><span class="linenos">55</span></a><span class="sd">    version.</span>
+</span><span id="FileReader-56"><a href="#FileReader-56"><span class="linenos">56</span></a><span class="sd">    """</span>
+</span><span id="FileReader-57"><a href="#FileReader-57"><span class="linenos">57</span></a>
+</span><span id="FileReader-58"><a href="#FileReader-58"><span class="linenos">58</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+</span><span id="FileReader-59"><a href="#FileReader-59"><span class="linenos">59</span></a><span class="w">        </span><span class="sd">"""Size of the file in bytes."""</span>
+</span><span id="FileReader-60"><a href="#FileReader-60"><span class="linenos">60</span></a>
+</span><span id="FileReader-61"><a href="#FileReader-61"><span class="linenos">61</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_range</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">start</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">end</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
+</span><span id="FileReader-62"><a href="#FileReader-62"><span class="linenos">62</span></a><span class="w">        </span><span class="sd">"""Bytes ``start`` to ``end`` (exclusive) of the file.</span>
+</span><span id="FileReader-63"><a href="#FileReader-63"><span class="linenos">63</span></a>
+</span><span id="FileReader-64"><a href="#FileReader-64"><span class="linenos">64</span></a><span class="sd">        Must return exactly ``end - start`` bytes. Searches make many small</span>
+</span><span id="FileReader-65"><a href="#FileReader-65"><span class="linenos">65</span></a><span class="sd">        reads, so a directory over slow storage will usually want to cache</span>
+</span><span id="FileReader-66"><a href="#FileReader-66"><span class="linenos">66</span></a><span class="sd">        them; index files never change once written, which makes caching</span>
+</span><span id="FileReader-67"><a href="#FileReader-67"><span class="linenos">67</span></a><span class="sd">        safe. tantivy-py does no caching of its own.</span>
+</span><span id="FileReader-68"><a href="#FileReader-68"><span class="linenos">68</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
@@ -665,14 +713,14 @@ version.</p>
 
     </div>
     <a class="headerlink" href="#FileReader.read_range"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="FileReader.read_range-41"><a href="#FileReader.read_range-41"><span class="linenos">41</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_range</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">start</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">end</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
-</span><span id="FileReader.read_range-42"><a href="#FileReader.read_range-42"><span class="linenos">42</span></a><span class="w">        </span><span class="sd">"""Bytes ``start`` to ``end`` (exclusive) of the file.</span>
-</span><span id="FileReader.read_range-43"><a href="#FileReader.read_range-43"><span class="linenos">43</span></a>
-</span><span id="FileReader.read_range-44"><a href="#FileReader.read_range-44"><span class="linenos">44</span></a><span class="sd">        Must return exactly ``end - start`` bytes. Searches make many small</span>
-</span><span id="FileReader.read_range-45"><a href="#FileReader.read_range-45"><span class="linenos">45</span></a><span class="sd">        reads, so a directory over slow storage will usually want to cache</span>
-</span><span id="FileReader.read_range-46"><a href="#FileReader.read_range-46"><span class="linenos">46</span></a><span class="sd">        them; index files never change once written, which makes caching</span>
-</span><span id="FileReader.read_range-47"><a href="#FileReader.read_range-47"><span class="linenos">47</span></a><span class="sd">        safe. tantivy-py does no caching of its own.</span>
-</span><span id="FileReader.read_range-48"><a href="#FileReader.read_range-48"><span class="linenos">48</span></a><span class="sd">        """</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="FileReader.read_range-61"><a href="#FileReader.read_range-61"><span class="linenos">61</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_range</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">start</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">end</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
+</span><span id="FileReader.read_range-62"><a href="#FileReader.read_range-62"><span class="linenos">62</span></a><span class="w">        </span><span class="sd">"""Bytes ``start`` to ``end`` (exclusive) of the file.</span>
+</span><span id="FileReader.read_range-63"><a href="#FileReader.read_range-63"><span class="linenos">63</span></a>
+</span><span id="FileReader.read_range-64"><a href="#FileReader.read_range-64"><span class="linenos">64</span></a><span class="sd">        Must return exactly ``end - start`` bytes. Searches make many small</span>
+</span><span id="FileReader.read_range-65"><a href="#FileReader.read_range-65"><span class="linenos">65</span></a><span class="sd">        reads, so a directory over slow storage will usually want to cache</span>
+</span><span id="FileReader.read_range-66"><a href="#FileReader.read_range-66"><span class="linenos">66</span></a><span class="sd">        them; index files never change once written, which makes caching</span>
+</span><span id="FileReader.read_range-67"><a href="#FileReader.read_range-67"><span class="linenos">67</span></a><span class="sd">        safe. tantivy-py does no caching of its own.</span>
+</span><span id="FileReader.read_range-68"><a href="#FileReader.read_range-68"><span class="linenos">68</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
@@ -697,8 +745,8 @@ safe. tantivy-py does no caching of its own.</p>
 
     </div>
     <a class="headerlink" href="#FileReader.size"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="FileReader.size-38"><a href="#FileReader.size-38"><span class="linenos">38</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-</span><span id="FileReader.size-39"><a href="#FileReader.size-39"><span class="linenos">39</span></a><span class="w">        </span><span class="sd">"""Size of the file in bytes."""</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="FileReader.size-58"><a href="#FileReader.size-58"><span class="linenos">58</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+</span><span id="FileReader.size-59"><a href="#FileReader.size-59"><span class="linenos">59</span></a><span class="w">        </span><span class="sd">"""Size of the file in bytes."""</span>
 </span></pre></div>
 
 
@@ -725,32 +773,38 @@ safe. tantivy-py does no caching of its own.</p>
 
     </div>
     <a class="headerlink" href="#FileWriter"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="FileWriter-51"><a href="#FileWriter-51"><span class="linenos">51</span></a><span class="nd">@runtime_checkable</span>
-</span><span id="FileWriter-52"><a href="#FileWriter-52"><span class="linenos">52</span></a><span class="k">class</span><span class="w"> </span><span class="nc">FileWriter</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
-</span><span id="FileWriter-53"><a href="#FileWriter-53"><span class="linenos">53</span></a><span class="w">    </span><span class="sd">"""A file being written, returned by ``Directory.open_write``.</span>
-</span><span id="FileWriter-54"><a href="#FileWriter-54"><span class="linenos">54</span></a>
-</span><span id="FileWriter-55"><a href="#FileWriter-55"><span class="linenos">55</span></a><span class="sd">    The file must not become visible (to ``exists`` or ``open_read``) until</span>
-</span><span id="FileWriter-56"><a href="#FileWriter-56"><span class="linenos">56</span></a><span class="sd">    ``close`` returns. Index files are written once and never modified</span>
-</span><span id="FileWriter-57"><a href="#FileWriter-57"><span class="linenos">57</span></a><span class="sd">    afterwards.</span>
-</span><span id="FileWriter-58"><a href="#FileWriter-58"><span class="linenos">58</span></a>
-</span><span id="FileWriter-59"><a href="#FileWriter-59"><span class="linenos">59</span></a><span class="sd">    A writer may also have an ``abort()`` method, taking no arguments. If it</span>
-</span><span id="FileWriter-60"><a href="#FileWriter-60"><span class="linenos">60</span></a><span class="sd">    does, tantivy calls it instead of ``close`` when it abandons the file,</span>
-</span><span id="FileWriter-61"><a href="#FileWriter-61"><span class="linenos">61</span></a><span class="sd">    for example after an error or a failed ``write``, so the backend can</span>
-</span><span id="FileWriter-62"><a href="#FileWriter-62"><span class="linenos">62</span></a><span class="sd">    discard the partial data. Without one, an abandoned file is simply never</span>
-</span><span id="FileWriter-63"><a href="#FileWriter-63"><span class="linenos">63</span></a><span class="sd">    closed. It is not declared here, so that writers without it still match</span>
-</span><span id="FileWriter-64"><a href="#FileWriter-64"><span class="linenos">64</span></a><span class="sd">    this protocol.</span>
-</span><span id="FileWriter-65"><a href="#FileWriter-65"><span class="linenos">65</span></a><span class="sd">    """</span>
-</span><span id="FileWriter-66"><a href="#FileWriter-66"><span class="linenos">66</span></a>
-</span><span id="FileWriter-67"><a href="#FileWriter-67"><span class="linenos">67</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]:</span>
-</span><span id="FileWriter-68"><a href="#FileWriter-68"><span class="linenos">68</span></a><span class="w">        </span><span class="sd">"""Append all of ``data``, a chunk of at most 1 MiB.</span>
-</span><span id="FileWriter-69"><a href="#FileWriter-69"><span class="linenos">69</span></a>
-</span><span id="FileWriter-70"><a href="#FileWriter-70"><span class="linenos">70</span></a><span class="sd">        Return None, or ``len(data)`` as a Python file object would. Anything</span>
-</span><span id="FileWriter-71"><a href="#FileWriter-71"><span class="linenos">71</span></a><span class="sd">        else, including a shorter count, fails the write, and with it the</span>
-</span><span id="FileWriter-72"><a href="#FileWriter-72"><span class="linenos">72</span></a><span class="sd">        commit; so does raising. A file with a failed write is never closed.</span>
-</span><span id="FileWriter-73"><a href="#FileWriter-73"><span class="linenos">73</span></a><span class="sd">        """</span>
-</span><span id="FileWriter-74"><a href="#FileWriter-74"><span class="linenos">74</span></a>
-</span><span id="FileWriter-75"><a href="#FileWriter-75"><span class="linenos">75</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="FileWriter-76"><a href="#FileWriter-76"><span class="linenos">76</span></a><span class="w">        </span><span class="sd">"""Finish the file and make it visible. Called once."""</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="FileWriter-71"><a href="#FileWriter-71"><span class="linenos"> 71</span></a><span class="nd">@runtime_checkable</span>
+</span><span id="FileWriter-72"><a href="#FileWriter-72"><span class="linenos"> 72</span></a><span class="k">class</span><span class="w"> </span><span class="nc">FileWriter</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
+</span><span id="FileWriter-73"><a href="#FileWriter-73"><span class="linenos"> 73</span></a><span class="w">    </span><span class="sd">"""A file being written, returned by ``Directory.open_write``.</span>
+</span><span id="FileWriter-74"><a href="#FileWriter-74"><span class="linenos"> 74</span></a>
+</span><span id="FileWriter-75"><a href="#FileWriter-75"><span class="linenos"> 75</span></a><span class="sd">    The file must not become visible (to ``exists`` or ``open_read``) until</span>
+</span><span id="FileWriter-76"><a href="#FileWriter-76"><span class="linenos"> 76</span></a><span class="sd">    ``close`` returns. Index files are written once and never modified</span>
+</span><span id="FileWriter-77"><a href="#FileWriter-77"><span class="linenos"> 77</span></a><span class="sd">    afterwards.</span>
+</span><span id="FileWriter-78"><a href="#FileWriter-78"><span class="linenos"> 78</span></a>
+</span><span id="FileWriter-79"><a href="#FileWriter-79"><span class="linenos"> 79</span></a><span class="sd">    A writer may also have an ``abort()`` method, taking no arguments. If it</span>
+</span><span id="FileWriter-80"><a href="#FileWriter-80"><span class="linenos"> 80</span></a><span class="sd">    does, tantivy calls it instead of ``close`` when it abandons the file,</span>
+</span><span id="FileWriter-81"><a href="#FileWriter-81"><span class="linenos"> 81</span></a><span class="sd">    for example after an error or a failed ``write``, so the backend can</span>
+</span><span id="FileWriter-82"><a href="#FileWriter-82"><span class="linenos"> 82</span></a><span class="sd">    discard the partial data. Without one, an abandoned file is simply never</span>
+</span><span id="FileWriter-83"><a href="#FileWriter-83"><span class="linenos"> 83</span></a><span class="sd">    closed. It is not declared here, so that writers without it still match</span>
+</span><span id="FileWriter-84"><a href="#FileWriter-84"><span class="linenos"> 84</span></a><span class="sd">    this protocol.</span>
+</span><span id="FileWriter-85"><a href="#FileWriter-85"><span class="linenos"> 85</span></a><span class="sd">    """</span>
+</span><span id="FileWriter-86"><a href="#FileWriter-86"><span class="linenos"> 86</span></a>
+</span><span id="FileWriter-87"><a href="#FileWriter-87"><span class="linenos"> 87</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]:</span>
+</span><span id="FileWriter-88"><a href="#FileWriter-88"><span class="linenos"> 88</span></a><span class="w">        </span><span class="sd">"""Append all of ``data``, a chunk of at most 1 MiB.</span>
+</span><span id="FileWriter-89"><a href="#FileWriter-89"><span class="linenos"> 89</span></a>
+</span><span id="FileWriter-90"><a href="#FileWriter-90"><span class="linenos"> 90</span></a><span class="sd">        Return None, or ``len(data)`` as a Python file object would. Anything</span>
+</span><span id="FileWriter-91"><a href="#FileWriter-91"><span class="linenos"> 91</span></a><span class="sd">        else, including a shorter count, fails the write, and with it the</span>
+</span><span id="FileWriter-92"><a href="#FileWriter-92"><span class="linenos"> 92</span></a><span class="sd">        commit; so does raising. A file with a failed write is never closed.</span>
+</span><span id="FileWriter-93"><a href="#FileWriter-93"><span class="linenos"> 93</span></a><span class="sd">        """</span>
+</span><span id="FileWriter-94"><a href="#FileWriter-94"><span class="linenos"> 94</span></a>
+</span><span id="FileWriter-95"><a href="#FileWriter-95"><span class="linenos"> 95</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="FileWriter-96"><a href="#FileWriter-96"><span class="linenos"> 96</span></a><span class="w">        </span><span class="sd">"""Finish the file and make it visible. Called at most once.</span>
+</span><span id="FileWriter-97"><a href="#FileWriter-97"><span class="linenos"> 97</span></a>
+</span><span id="FileWriter-98"><a href="#FileWriter-98"><span class="linenos"> 98</span></a><span class="sd">        If ``close`` raises, the commit fails with that error and tantivy</span>
+</span><span id="FileWriter-99"><a href="#FileWriter-99"><span class="linenos"> 99</span></a><span class="sd">        does not call ``abort``: whatever ``close`` had started (finalising a</span>
+</span><span id="FileWriter-100"><a href="#FileWriter-100"><span class="linenos">100</span></a><span class="sd">        multipart upload, say) is the backend's to clean up before raising.</span>
+</span><span id="FileWriter-101"><a href="#FileWriter-101"><span class="linenos">101</span></a><span class="sd">        The file must not be left visible unless it is complete.</span>
+</span><span id="FileWriter-102"><a href="#FileWriter-102"><span class="linenos">102</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
@@ -823,12 +877,23 @@ this protocol.</p>
 
     </div>
     <a class="headerlink" href="#FileWriter.close"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="FileWriter.close-75"><a href="#FileWriter.close-75"><span class="linenos">75</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-</span><span id="FileWriter.close-76"><a href="#FileWriter.close-76"><span class="linenos">76</span></a><span class="w">        </span><span class="sd">"""Finish the file and make it visible. Called once."""</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="FileWriter.close-95"><a href="#FileWriter.close-95"><span class="linenos"> 95</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="FileWriter.close-96"><a href="#FileWriter.close-96"><span class="linenos"> 96</span></a><span class="w">        </span><span class="sd">"""Finish the file and make it visible. Called at most once.</span>
+</span><span id="FileWriter.close-97"><a href="#FileWriter.close-97"><span class="linenos"> 97</span></a>
+</span><span id="FileWriter.close-98"><a href="#FileWriter.close-98"><span class="linenos"> 98</span></a><span class="sd">        If ``close`` raises, the commit fails with that error and tantivy</span>
+</span><span id="FileWriter.close-99"><a href="#FileWriter.close-99"><span class="linenos"> 99</span></a><span class="sd">        does not call ``abort``: whatever ``close`` had started (finalising a</span>
+</span><span id="FileWriter.close-100"><a href="#FileWriter.close-100"><span class="linenos">100</span></a><span class="sd">        multipart upload, say) is the backend's to clean up before raising.</span>
+</span><span id="FileWriter.close-101"><a href="#FileWriter.close-101"><span class="linenos">101</span></a><span class="sd">        The file must not be left visible unless it is complete.</span>
+</span><span id="FileWriter.close-102"><a href="#FileWriter.close-102"><span class="linenos">102</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 
-            <div class="docstring"><p>Finish the file and make it visible. Called once.</p>
+            <div class="docstring"><p>Finish the file and make it visible. Called at most once.</p>
+
+<p>If <code><a href="#FileWriter.close">close</a></code> raises, the commit fails with that error and tantivy
+does not call <code>abort</code>: whatever <code><a href="#FileWriter.close">close</a></code> had started (finalising a
+multipart upload, say) is the backend's to clean up before raising.
+The file must not be left visible unless it is complete.</p>
 </div>
 
 
@@ -844,13 +909,13 @@ this protocol.</p>
 
     </div>
     <a class="headerlink" href="#FileWriter.write"></a>
-            <div class="pdoc-code codehilite"><pre><span></span><span id="FileWriter.write-67"><a href="#FileWriter.write-67"><span class="linenos">67</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]:</span>
-</span><span id="FileWriter.write-68"><a href="#FileWriter.write-68"><span class="linenos">68</span></a><span class="w">        </span><span class="sd">"""Append all of ``data``, a chunk of at most 1 MiB.</span>
-</span><span id="FileWriter.write-69"><a href="#FileWriter.write-69"><span class="linenos">69</span></a>
-</span><span id="FileWriter.write-70"><a href="#FileWriter.write-70"><span class="linenos">70</span></a><span class="sd">        Return None, or ``len(data)`` as a Python file object would. Anything</span>
-</span><span id="FileWriter.write-71"><a href="#FileWriter.write-71"><span class="linenos">71</span></a><span class="sd">        else, including a shorter count, fails the write, and with it the</span>
-</span><span id="FileWriter.write-72"><a href="#FileWriter.write-72"><span class="linenos">72</span></a><span class="sd">        commit; so does raising. A file with a failed write is never closed.</span>
-</span><span id="FileWriter.write-73"><a href="#FileWriter.write-73"><span class="linenos">73</span></a><span class="sd">        """</span>
+            <div class="pdoc-code codehilite"><pre><span></span><span id="FileWriter.write-87"><a href="#FileWriter.write-87"><span class="linenos">87</span></a>    <span class="k">def</span><span class="w"> </span><span class="nf">write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]:</span>
+</span><span id="FileWriter.write-88"><a href="#FileWriter.write-88"><span class="linenos">88</span></a><span class="w">        </span><span class="sd">"""Append all of ``data``, a chunk of at most 1 MiB.</span>
+</span><span id="FileWriter.write-89"><a href="#FileWriter.write-89"><span class="linenos">89</span></a>
+</span><span id="FileWriter.write-90"><a href="#FileWriter.write-90"><span class="linenos">90</span></a><span class="sd">        Return None, or ``len(data)`` as a Python file object would. Anything</span>
+</span><span id="FileWriter.write-91"><a href="#FileWriter.write-91"><span class="linenos">91</span></a><span class="sd">        else, including a shorter count, fails the write, and with it the</span>
+</span><span id="FileWriter.write-92"><a href="#FileWriter.write-92"><span class="linenos">92</span></a><span class="sd">        commit; so does raising. A file with a failed write is never closed.</span>
+</span><span id="FileWriter.write-93"><a href="#FileWriter.write-93"><span class="linenos">93</span></a><span class="sd">        """</span>
 </span></pre></div>
 
 

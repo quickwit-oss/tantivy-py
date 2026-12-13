@@ -92,7 +92,13 @@ class FileWriter(Protocol):
         """
 
     def close(self) -> None:
-        """Finish the file and make it visible. Called once."""
+        """Finish the file and make it visible. Called at most once.
+
+        If ``close`` raises, the commit fails with that error and tantivy
+        does not call ``abort``: whatever ``close`` had started (finalising a
+        multipart upload, say) is the backend's to clean up before raising.
+        The file must not be left visible unless it is complete.
+        """
 
 
 @runtime_checkable

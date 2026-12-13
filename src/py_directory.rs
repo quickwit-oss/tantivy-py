@@ -650,6 +650,9 @@ impl TerminatingWrite for PyFileWriter {
         // Never close a file with a failed write: Drop aborts it instead.
         self.check_usable()?;
         self.send_buffer()?;
+        // Taken before close(): whatever happens, close() and abort() are
+        // never both called. A failed close() is the backend's to clean up
+        // (see tantivy.FileWriter.close).
         let writer = self.writer.take().expect("checked above");
         with_gil(|py| {
             writer

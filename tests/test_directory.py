@@ -475,6 +475,37 @@ def test_write_must_return_none_or_the_length(directory):
     )
 
 
+def test_failed_close_fails_the_commit_without_abort(directory):
+    # If close() raises, the commit fails with its error, and abort() is not
+    # called: cleaning up after a failed close() is the backend's job.
+    _add(Index(_schema(), path=directory), "kept")
+    meta_before = directory.files["meta.json"]
+
+    class FailingClose(MemoryDirectory):
+        def open_write(self, path):
+            writer = super().open_write(path)
+            if path.endswith(".store"):
+
+                def close():
+                    raise OSError("multipart upload could not be completed")
+
+                writer.close = close
+            return writer
+
+    broken = FailingClose()
+    broken.files = directory.files
+    broken.locks = directory.locks
+    writer = Index.open(broken).writer(15_000_000, 1)
+    writer.add_document(Document(title="lost", body="body", n=1))
+    with pytest.raises(ValueError, match="multipart upload could not be completed"):
+        writer.commit()
+    del writer
+
+    assert not any(p.endswith(".store") for p in broken.aborted)
+    assert directory.files["meta.json"] == meta_before
+    assert _titles(Index.open(directory)) == ["kept"]
+
+
 def test_write_may_return_the_byte_count(directory):
     # Like a Python file object's write().
     def counting(writer, data):
