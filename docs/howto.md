@@ -13,130 +13,128 @@ can succeed.
 Note that the bindings are using [PyO3](https://github.com/PyO3/pyo3), which
 only supports python3.
 
-## Store an index in S3, Google Cloud Storage or Azure
+## Store an index somewhere other than local disk
 
-Pass an object store URI wherever a path is accepted: `Index(schema, path=...)`,
-`Index.open`, `Index.exists` and `Index.is_compatible`.
+`Index`, `Index.open`, `Index.exists` and `Index.is_compatible` take a
+filesystem path, or any object implementing the `tantivy.Directory` protocol.
+tantivy then reads and writes the index through that object, which can keep
+the files anywhere: object storage, a database, memory. tantivy-py itself
+only ships the filesystem and in-memory (`path=None`) storage; support for
+other storage belongs in separate packages built on this protocol.
 
-| Store | URI |
-|-------|-----|
-| Amazon S3 and S3-compatible stores (MinIO, R2, ...) | `s3://bucket/prefix` |
-| Google Cloud Storage | `gs://bucket/prefix` |
-| Azure Blob Storage | `az://container/prefix` or `abfss://container@account.dfs.core.windows.net/prefix` |
-| In memory, shared within the process (for tests) | `memory:///prefix` |
+A directory needs these methods. Paths are file names relative to the
+index's root, such as `meta.json`.
 
-Everything else works as it does for an index on disk:
+| Method | Does |
+|--------|------|
+| `file_size(path) -> int` | Size of a file; raise `FileNotFoundError` if missing. |
+| `read_range(path, start, end) -> bytes` | Exactly bytes `start` to `end` of a file. |
+| `exists(path) -> bool` | Whether a file exists. |
+| `delete(path)` | Delete a file; raise `FileNotFoundError` if missing. |
+| `atomic_read(path) -> bytes` | A whole (small) file; raise `FileNotFoundError` if missing. |
+| `atomic_write(path, data)` | Replace a file atomically. Writing `meta.json` is a commit. |
+| `open_write(path) -> writer` | Start a new file. The writer gets `write(data)` calls, then `close()`, after which the file must be visible. An optional `abort()` is called instead if tantivy abandons the file. |
+| `acquire_lock(path) -> handle or None` | Take a lock without waiting, returning a handle with `release()`, or `None` if it is held elsewhere. |
+
+tantivy calls these from several threads at once, so they must be
+thread-safe. Index files are written once and never changed, so a directory
+over slow storage can cache reads safely. The writer lock
+(`.tantivy-writer.lock`) must exclude writers in other processes too if the
+storage is shared.
+
+A complete in-memory example:
 
 ```python
+import threading
+
 import tantivy
 
+
+class MemoryDirectory:
+    def __init__(self):
+        self.files = {}
+        self.locks = set()
+        self.mutex = threading.Lock()
+
+    def file_size(self, path):
+        with self.mutex:
+            if path not in self.files:
+                raise FileNotFoundError(path)
+            return len(self.files[path])
+
+    def read_range(self, path, start, end):
+        with self.mutex:
+            return self.files[path][start:end]
+
+    def exists(self, path):
+        with self.mutex:
+            return path in self.files
+
+    def delete(self, path):
+        with self.mutex:
+            if path not in self.files:
+                raise FileNotFoundError(path)
+            del self.files[path]
+
+    def atomic_read(self, path):
+        with self.mutex:
+            if path not in self.files:
+                raise FileNotFoundError(path)
+            return self.files[path]
+
+    def atomic_write(self, path, data):
+        with self.mutex:
+            self.files[path] = bytes(data)
+
+    def open_write(self, path):
+        directory, chunks = self, []
+
+        class Writer:
+            def write(self, data):
+                chunks.append(bytes(data))
+
+            def close(self):
+                with directory.mutex:
+                    directory.files[path] = b"".join(chunks)
+
+        return Writer()
+
+    def acquire_lock(self, path):
+        with self.mutex:
+            if path in self.locks:
+                return None
+            self.locks.add(path)
+        directory = self
+
+        class Lock:
+            def release(self):
+                with directory.mutex:
+                    directory.locks.discard(path)
+
+        return Lock()
+
+
+storage = MemoryDirectory()
 schema = tantivy.SchemaBuilder().add_text_field("title", stored=True).build()
-index = tantivy.Index(schema, path="memory:///howto/books")
+index = tantivy.Index(schema, path=storage)
 
 writer = index.writer()
 writer.add_document(tantivy.Document(title="The Old Man and the Sea"))
 writer.commit()
 writer.wait_merging_threads()
 
-index.reload()
-searcher = index.searcher()
-assert searcher.search(index.parse_query("sea", ["title"]), 1).count == 1
-assert tantivy.Index.exists("memory:///howto/books")
+reopened = tantivy.Index.open(storage)
+searcher = reopened.searcher()
+assert searcher.search(reopened.parse_query("sea", ["title"]), 1).count == 1
+assert isinstance(storage, tantivy.Directory)
 ```
 
-### Credentials and settings
+`tantivy.Directory`, `tantivy.FileWriter` and `tantivy.DirectoryLock` are
+`typing.Protocol` classes for type checkers; a directory doesn't need to
+inherit from them.
 
-By default credentials and settings come from the provider's usual
-environment variables (`AWS_ACCESS_KEY_ID`, `AWS_REGION`,
-`GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_ACCOUNT_NAME`, ...). For S3,
-the `[default]` profile in `~/.aws/config` and `~/.aws/credentials` is also
-read, and the bucket's region is looked up if none is set.
-
-`storage_options` overrides them. The keys are those of the
-[`object_store`](https://docs.rs/object_store) crate's
-`AmazonS3ConfigKey`, `GoogleConfigKey` and `AzureConfigKey`, and an unknown key
-raises `ValueError` rather than being ignored:
-
-```py
-index = tantivy.Index.open(
-    "s3://my-bucket/indexes/books",
-    storage_options={
-        "endpoint": "http://localhost:9000",  # e.g. a local MinIO
-        "region": "us-east-1",
-        "aws_access_key_id": "...",
-        "aws_secret_access_key": "...",
-    },
-)
-```
-
-For credentials that expire, such as AWS SSO, assumed roles or Google and
-Azure tokens, pass a `credential_provider`. The built-in ones use each cloud's
-own Python library, so whatever works with the cloud's CLI works here:
-
-```py
-from tantivy import CredentialProviderAWS, CredentialProviderAzure, CredentialProviderGCP
-
-# boto3: profiles, SSO, environment, instance roles. Needs `pip install boto3`.
-provider = CredentialProviderAWS(profile_name="prod")
-# Assume a role with the session's credentials.
-provider = CredentialProviderAWS(
-    assume_role={"RoleArn": "arn:aws:iam::123456789012:role/search", "RoleSessionName": "tantivy"}
-)
-# google.auth.default(). Needs `pip install google-auth`.
-provider = CredentialProviderGCP()
-# azure.identity.DefaultAzureCredential(). Needs `pip install azure-identity`.
-provider = CredentialProviderAzure()
-
-index = tantivy.Index.open("s3://my-bucket/indexes/books", credential_provider=provider)
-```
-
-Any function returning `(credentials, expiry)` also works. `expiry` is a Unix
-timestamp, or `None` for credentials that never expire, and the function is
-called again shortly before it:
-
-```py
-def my_credentials():
-    token = fetch_token_somehow()
-    return {"bearer_token": token.value}, token.expires_at
-
-index = tantivy.Index.open("gs://my-bucket/books", credential_provider=my_credentials)
-```
-
-The keys are `aws_access_key_id`, `aws_secret_access_key` and optionally
-`aws_session_token` for S3; `bearer_token` for Google Cloud Storage; and one of
-`bearer_token`, `account_key` or `sas_token` for Azure.
-
-### How it behaves
-
-- **One writer at a time.** The writer lock is an object created with a
-  conditional write, so a second `index.writer()` anywhere raises
-  `ValueError`, as it does on disk. The holder refreshes the lock in the
-  background. If a writer crashes, its lock is taken over once it has gone
-  unrefreshed for 2 minutes. The store must support conditional writes; S3,
-  Google Cloud Storage, Azure and MinIO all do.
-- **Readers see new commits.** With the default reload policy, an index
-  notices commits from other processes within about a second, by checking
-  `meta.json`. Call `index.reload()` to pick up a commit straight away.
-- **Reads are cached.** Index files never change once written, so data read
-  from the store is kept in an in-memory cache shared by every index in the
-  process. Searches that touch the same parts of the index skip the network.
-  The first search after opening an index is slower than on local disk.
-- **Requests cost money.** Each uncached read is a GET request and each poll a
-  HEAD request, both billed by most cloud providers.
-
-These environment variables tune the behaviour:
-
-| Variable | Default | Meaning |
-|----------|---------|---------|
-| `TANTIVY_OBJECT_STORE_CACHE_BYTES` | `268435456` (256 MiB) | Size of the read cache; `0` disables it. |
-| `TANTIVY_OBJECT_STORE_POLL_SECONDS` | `1` | How often readers check for new commits; `0` disables it. |
-| `TANTIVY_OBJECT_STORE_LOCK_TIMEOUT_SECONDS` | `120` | How long an unrefreshed lock lasts before it may be taken over. |
-| `TANTIVY_HTTP_CONNECT_TIMEOUT_SECONDS` | `300` | Connection timeout for requests to the store. |
-
-Object store support is built into the published wheels. When building from
-source, it is controlled by the `cloud` Cargo feature (or `aws`, `gcp` and
-`azure` for a single provider), which `pip install` and `maturin` enable
-through `pyproject.toml`.
+An `Index` notices commits made through itself straight away. Call
+`index.reload()` to pick up commits made by another process.
 
 ## Set up a development environment to work on tantivy-py itself
 
@@ -166,29 +164,6 @@ to run only the tests including "simple_search" in the test name, and only
 on Python 3.11:
 
     nox -s test-3.11 -- -k simple_search
-
-### Object store tests
-
-The object store tests run against local emulators of each cloud's API, and
-skip any emulator that isn't available:
-
-- **S3:** [moto](https://github.com/getmoto/moto), installed with the dev
-  requirements. Nothing else to do.
-- **Azure:** [Azurite](https://github.com/Azure/Azurite):
-  `npm install -g azurite`.
-- **Google Cloud Storage:** fake-gcs-server, in the fork with XML API support
-  that `object_store` also tests against. Either run its container and point
-  the tests at it:
-
-        docker run -d -p 4443:4443 tustvold/fake-gcs-server \
-            -scheme http -backend memory -public-host localhost:4443
-        export TANTIVY_TEST_FAKE_GCS_URL=http://localhost:4443
-
-    or build it from `github.com/tustvold/fake-gcs-server` (branch
-    `support-xml-api`) and set `TANTIVY_TEST_FAKE_GCS` to the binary.
-
-The emulator doesn't support conditional uploads, so the GCS writer-lock tests
-are skipped against it.
 
 ## Doctests
 

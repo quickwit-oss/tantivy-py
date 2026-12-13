@@ -1,111 +1,84 @@
 //! Turns the `path` a user passes to `Index` into a tantivy `Directory`.
 //!
-//! A plain filesystem path opens an `MmapDirectory`, as it always has. A URI
-//! with a scheme (`s3://bucket/prefix`, `gs://...`, `az://...`,
-//! `memory:///...`) opens an object store directory, which is only available
-//! when the extension is built with the `cloud` feature (or one of the
-//! `aws`, `gcp`, `azure` features).
+//! A string is a filesystem path and opens an `MmapDirectory`, as it always
+//! has. Any other object is a user-supplied directory implementing the
+//! protocol documented in `tantivy.Directory`, wrapped by `PyDirectory`. This
+//! is the extension point for storing indexes somewhere other than local
+//! disk (an object store, a database, ...) from a separate package.
 
-use std::collections::HashMap;
-
-use pyo3::{exceptions, Py, PyAny, PyResult};
+use pyo3::{exceptions, prelude::*, types::PyString};
 use tantivy as tv;
 use tantivy::directory::{Directory, MmapDirectory};
 
-use crate::to_pyerr;
+use crate::{py_directory::PyDirectory, to_pyerr};
 
-/// Open the directory that `path` refers to.
-///
-/// `storage_options` configures the object store (credentials, region,
-/// endpoint, ...). It is an error to pass it with a filesystem path.
-pub(crate) fn open_directory(
-    path: &str,
-    storage_options: Option<HashMap<String, String>>,
-    credential_provider: Option<Py<PyAny>>,
-) -> PyResult<Box<dyn Directory>> {
-    match uri_scheme(path) {
-        None => {
-            for (given, name) in [
-                (storage_options.is_some(), "storage_options"),
-                (credential_provider.is_some(), "credential_provider"),
-            ] {
-                if given {
-                    return Err(exceptions::PyValueError::new_err(format!(
-                        "{name} can only be used with an object store URI \
-                         such as 's3://bucket/path', not a filesystem path"
-                    )));
-                }
+/// Where an index lives, extracted while the GIL is held so it can be used
+/// after releasing it.
+pub(crate) enum IndexLocation {
+    Path(String),
+    Directory(PyDirectory),
+}
+
+impl IndexLocation {
+    pub(crate) fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(path) = obj.cast::<PyString>() {
+            return Ok(IndexLocation::Path(path.to_str()?.to_owned()));
+        }
+        // Paths given as `pathlib.Path` keep working like strings.
+        if let Ok(fspath) = obj.call_method0("__fspath__") {
+            return Ok(IndexLocation::Path(fspath.extract()?));
+        }
+        PyDirectory::new(obj).map(IndexLocation::Directory)
+    }
+
+    /// The directory, with filesystem errors reported as `Index()` and
+    /// `Index.exists` always have.
+    pub(crate) fn open(self) -> PyResult<Box<dyn Directory>> {
+        self.open_with(to_pyerr)
+    }
+
+    /// The directory, with filesystem errors reported as `Index.open` and
+    /// `Index.is_compatible` always have (they used `Index::open_in_dir`,
+    /// which wraps the error in a `TantivyError`).
+    pub(crate) fn open_as_index_dir(self) -> PyResult<Box<dyn Directory>> {
+        self.open_with(|e| to_pyerr(tv::TantivyError::from(e)))
+    }
+
+    fn open_with(
+        self,
+        on_error: impl FnOnce(tv::directory::error::OpenDirectoryError) -> PyErr,
+    ) -> PyResult<Box<dyn Directory>> {
+        match self {
+            IndexLocation::Path(path) => {
+                Ok(Box::new(MmapDirectory::open(&path).map_err(on_error)?))
             }
-            // Convert through `TantivyError` so error messages match the ones
-            // `Index::open_in_dir` produced before this function existed.
-            let directory = MmapDirectory::open(path)
-                .map_err(|e| to_pyerr(tv::TantivyError::from(e)))?;
-            Ok(Box::new(directory))
-        }
-        Some(_scheme) => {
-            open_object_store(path, storage_options, credential_provider)
+            IndexLocation::Directory(directory) => Ok(Box::new(directory)),
         }
     }
 }
 
-#[cfg(feature = "object-store")]
-fn open_object_store(
-    uri: &str,
-    storage_options: Option<HashMap<String, String>>,
-    credential_provider: Option<Py<PyAny>>,
-) -> PyResult<Box<dyn Directory>> {
-    let directory = crate::object_store_directory::ObjectStoreDirectory::open(
-        uri,
-        storage_options.unwrap_or_default(),
-        credential_provider,
-    )?;
-    Ok(Box::new(directory))
-}
-
-#[cfg(not(feature = "object-store"))]
-fn open_object_store(
-    uri: &str,
-    _storage_options: Option<HashMap<String, String>>,
-    _credential_provider: Option<Py<PyAny>>,
-) -> PyResult<Box<dyn Directory>> {
-    Err(exceptions::PyValueError::new_err(format!(
-        "Cannot open '{uri}': this build of tantivy has no object store \
-         support. Install a build compiled with the `cloud` feature, or pass \
-         a filesystem path."
-    )))
-}
-
-/// The scheme of `path` if it is a URI such as `s3://bucket/key`, else `None`.
-///
-/// `file://` is deliberately not treated as a URI, so such paths behave as
-/// they did before object store support existed. A single-letter scheme is
-/// rejected so that Windows paths like `C://index` stay filesystem paths.
-fn uri_scheme(path: &str) -> Option<&str> {
-    let (scheme, _) = path.split_once("://")?;
-    let mut chars = scheme.chars();
-    let valid = scheme.len() > 1
-        && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
-    (valid && !scheme.eq_ignore_ascii_case("file")).then_some(scheme)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::uri_scheme;
-
-    #[test]
-    fn detects_object_store_uris() {
-        assert_eq!(uri_scheme("s3://bucket/idx"), Some("s3"));
-        assert_eq!(uri_scheme("gs://bucket"), Some("gs"));
-        assert_eq!(uri_scheme("memory:///idx"), Some("memory"));
+/// Reject a `path` that is neither a string, a path-like object nor a
+/// directory. An object with some of the directory methods is probably a
+/// directory with a mistake in it, so name what is missing; for anything
+/// else (an int, None, bytes) just say what is accepted.
+pub(crate) fn not_a_directory(
+    obj: &Bound<'_, PyAny>,
+    missing: &[&str],
+    required: usize,
+) -> PyErr {
+    let type_name = obj
+        .get_type()
+        .name()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| "object".into());
+    if missing.len() == required {
+        return exceptions::PyTypeError::new_err(format!(
+            "path must be a str, an os.PathLike or a tantivy.Directory, \
+             not {type_name}"
+        ));
     }
-
-    #[test]
-    fn keeps_filesystem_paths() {
-        assert_eq!(uri_scheme("/tmp/index"), None);
-        assert_eq!(uri_scheme("relative/index"), None);
-        assert_eq!(uri_scheme("C://index"), None);
-        assert_eq!(uri_scheme("file:///tmp/index"), None);
-        assert_eq!(uri_scheme("weird dir://x"), None);
-    }
+    exceptions::PyTypeError::new_err(format!(
+        "{type_name} is not a complete tantivy.Directory: it is missing {}",
+        missing.join(", ")
+    ))
 }

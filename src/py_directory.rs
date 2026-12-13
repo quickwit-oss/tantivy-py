@@ -1,0 +1,419 @@
+//! A tantivy `Directory` backed by a Python object.
+//!
+//! This lets a separate package store indexes anywhere (object storage, a
+//! database, ...) without that code living in tantivy-py: it implements the
+//! small protocol documented in `tantivy.Directory`, and tantivy-py adapts it.
+//! A Rust trait object cannot be handed between separately compiled Python
+//! extensions, so a Python-level protocol is the boundary.
+//!
+//! tantivy calls the directory from its own threads (indexing, merging) as
+//! well as the caller's, so every call here takes the GIL with
+//! `Python::attach`, which is re-entrant on a thread that already holds it.
+//! A deadlock needs a thread holding the GIL while it waits on another
+//! thread that wants it. tantivy-py's methods that wait on tantivy's threads
+//! (`commit`, `wait_merging_threads`, `add_document` when the queue is full,
+//! creating a writer) already release the GIL; dropping an `IndexWriter`,
+//! which joins its threads, is made to as well (see `index.rs`).
+
+use std::{
+    fmt,
+    io::{self, BufWriter, Write},
+    ops::Range,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+use pyo3::{
+    exceptions::{PyFileExistsError, PyFileNotFoundError, PyPermissionError},
+    prelude::*,
+    types::PyBytes,
+};
+use tantivy::{
+    directory::{
+        error::{DeleteError, LockError, OpenReadError, OpenWriteError},
+        AntiCallToken, Directory, DirectoryLock, FileHandle, Lock, OwnedBytes,
+        TerminatingWrite, WatchCallback, WatchCallbackList, WatchHandle,
+        WritePtr,
+    },
+    HasLen,
+};
+
+use crate::directory::not_a_directory;
+
+/// The methods a directory object must have; see `tantivy.Directory`.
+const REQUIRED_METHODS: [&str; 8] = [
+    "file_size",
+    "read_range",
+    "exists",
+    "delete",
+    "atomic_read",
+    "atomic_write",
+    "open_write",
+    "acquire_lock",
+];
+
+/// Data written to a file is passed to Python in chunks of this size, to
+/// keep the number of GIL round trips low without holding whole files.
+const WRITE_CHUNK: usize = 1024 * 1024;
+
+/// Retry schedule for a blocking lock; matches tantivy's own directories.
+const LOCK_RETRIES: usize = 100;
+const LOCK_RETRY_WAIT: Duration = Duration::from_millis(100);
+
+const META_FILEPATH: &str = "meta.json";
+
+#[derive(Clone)]
+pub(crate) struct PyDirectory {
+    inner: Arc<Py<PyAny>>,
+    /// `repr()` of the object, for debug output and error messages.
+    name: Arc<str>,
+    watchers: Arc<WatchCallbackList>,
+}
+
+impl fmt::Debug for PyDirectory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PyDirectory({})", self.name)
+    }
+}
+
+impl PyDirectory {
+    pub(crate) fn new(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let missing: Vec<&str> = REQUIRED_METHODS
+            .into_iter()
+            .filter(|method| !obj.hasattr(*method).unwrap_or(false))
+            .collect();
+        if !missing.is_empty() {
+            return Err(not_a_directory(obj, &missing, REQUIRED_METHODS.len()));
+        }
+        Ok(PyDirectory {
+            inner: Arc::new(obj.clone().unbind()),
+            name: obj.repr()?.to_string().into(),
+            watchers: Arc::default(),
+        })
+    }
+
+    /// Call into the Python object with the GIL held, translating a Python
+    /// exception into an `io::Error`.
+    fn call<T>(
+        &self,
+        f: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>,
+    ) -> io::Result<T> {
+        Python::attach(|py| {
+            f(self.inner.bind(py)).map_err(|e| to_io_error(py, e))
+        })
+    }
+}
+
+/// Map a Python exception to the `io::ErrorKind` tantivy acts on.
+fn to_io_error(py: Python<'_>, err: PyErr) -> io::Error {
+    let kind = if err.is_instance_of::<PyFileNotFoundError>(py) {
+        io::ErrorKind::NotFound
+    } else if err.is_instance_of::<PyFileExistsError>(py) {
+        io::ErrorKind::AlreadyExists
+    } else if err.is_instance_of::<PyPermissionError>(py) {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::Other
+    };
+    // "ExceptionType: message", so the cause survives into tantivy's error.
+    io::Error::new(kind, err.to_string())
+}
+
+fn path_str(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path is not valid UTF-8: {path:?}"),
+        )
+    })
+}
+
+/// The contents of a returned `bytes`, `bytearray` or other buffer.
+fn to_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(bytes) = obj.cast::<PyBytes>() {
+        return Ok(bytes.as_bytes().to_vec());
+    }
+    // bytearray, memoryview, ...: copy through `bytes()`.
+    let bytes = obj.py().get_type::<PyBytes>().call1((obj,))?;
+    Ok(bytes.cast::<PyBytes>()?.as_bytes().to_vec())
+}
+
+impl Directory for PyDirectory {
+    fn get_file_handle(
+        &self,
+        path: &Path,
+    ) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let wrap = |e: io::Error| match e.kind() {
+            io::ErrorKind::NotFound => {
+                OpenReadError::FileDoesNotExist(path.to_owned())
+            }
+            _ => OpenReadError::wrap_io_error(e, path.to_owned()),
+        };
+        let name = path_str(path).map_err(wrap)?;
+        let len = self
+            .call(|dir| {
+                dir.call_method1("file_size", (name,))?.extract::<usize>()
+            })
+            .map_err(wrap)?;
+        Ok(Arc::new(PyFileHandle {
+            directory: self.clone(),
+            path: name.to_owned(),
+            len,
+        }))
+    }
+
+    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        let io_error = |io_error: io::Error| DeleteError::IoError {
+            io_error: Arc::new(io_error),
+            filepath: path.to_owned(),
+        };
+        let name = path_str(path).map_err(io_error)?;
+        match self.call(|dir| dir.call_method1("delete", (name,)).map(drop)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(DeleteError::FileDoesNotExist(path.to_owned()))
+            }
+            Err(e) => Err(io_error(e)),
+        }
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        let wrap = |e| OpenReadError::wrap_io_error(e, path.to_owned());
+        let name = path_str(path).map_err(wrap)?;
+        self.call(|dir| dir.call_method1("exists", (name,))?.extract::<bool>())
+            .map_err(wrap)
+    }
+
+    fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        let io_error = |e: io::Error| match e.kind() {
+            io::ErrorKind::AlreadyExists => {
+                OpenWriteError::FileAlreadyExists(path.to_owned())
+            }
+            _ => OpenWriteError::IoError {
+                io_error: Arc::new(e),
+                filepath: path.to_owned(),
+            },
+        };
+        let name = path_str(path).map_err(io_error)?;
+        let exists = self
+            .call(|dir| dir.call_method1("exists", (name,))?.extract::<bool>())
+            .map_err(io_error)?;
+        if exists {
+            return Err(OpenWriteError::FileAlreadyExists(path.to_owned()));
+        }
+        let writer = self
+            .call(|dir| Ok(dir.call_method1("open_write", (name,))?.unbind()))
+            .map_err(io_error)?;
+        Ok(BufWriter::new(Box::new(PyFileWriter {
+            writer: Some(writer),
+            buffer: Vec::new(),
+        })))
+    }
+
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        let wrap = |e: io::Error| match e.kind() {
+            io::ErrorKind::NotFound => {
+                OpenReadError::FileDoesNotExist(path.to_owned())
+            }
+            _ => OpenReadError::wrap_io_error(e, path.to_owned()),
+        };
+        let name = path_str(path).map_err(wrap)?;
+        self.call(|dir| to_vec(&dir.call_method1("atomic_read", (name,))?))
+            .map_err(wrap)
+    }
+
+    fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let name = path_str(path)?;
+        self.call(|dir| {
+            let data = PyBytes::new(dir.py(), data);
+            dir.call_method1("atomic_write", (name, data)).map(drop)
+        })?;
+        if path == Path::new(META_FILEPATH) {
+            // Readers on this directory reload on commit, as with tantivy's
+            // RamDirectory. Commits by other processes are picked up with
+            // `Index.reload()`.
+            drop(self.watchers.broadcast());
+        }
+        Ok(())
+    }
+
+    fn sync_directory(&self) -> io::Result<()> {
+        // Durability is the directory's business: a completed `close()` or
+        // `atomic_write()` is taken as durable.
+        Ok(())
+    }
+
+    fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+        let io_error = |e: io::Error| LockError::IoError(Arc::new(e));
+        let name = path_str(&lock.filepath).map_err(io_error)?;
+        let mut retries_left = if lock.is_blocking { LOCK_RETRIES } else { 0 };
+        loop {
+            let handle = self
+                .call(|dir| {
+                    let handle = dir.call_method1("acquire_lock", (name,))?;
+                    Ok((!handle.is_none()).then(|| handle.unbind()))
+                })
+                .map_err(io_error)?;
+            if let Some(handle) = handle {
+                return Ok(DirectoryLock::from(Box::new(PyLock { handle })));
+            }
+            if retries_left == 0 {
+                return Err(LockError::LockBusy);
+            }
+            retries_left -= 1;
+            thread::sleep(LOCK_RETRY_WAIT);
+        }
+    }
+
+    fn watch(
+        &self,
+        watch_callback: WatchCallback,
+    ) -> tantivy::Result<WatchHandle> {
+        Ok(self.watchers.subscribe(watch_callback))
+    }
+}
+
+/// Releases a lock by calling `release()` on the handle `acquire_lock`
+/// returned.
+struct PyLock {
+    handle: Py<PyAny>,
+}
+
+impl Drop for PyLock {
+    fn drop(&mut self) {
+        // `try_attach`: if the interpreter is shutting down there is nobody
+        // left to release the lock for.
+        Python::try_attach(|py| {
+            if let Err(e) = self.handle.call_method0(py, "release") {
+                eprintln!("tantivy: failed to release directory lock: {e}");
+            }
+        });
+    }
+}
+
+#[derive(Debug)]
+struct PyFileHandle {
+    directory: PyDirectory,
+    path: String,
+    len: usize,
+}
+
+impl HasLen for PyFileHandle {
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl FileHandle for PyFileHandle {
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        if range.is_empty() {
+            return Ok(OwnedBytes::empty());
+        }
+        let data = self.directory.call(|dir| {
+            to_vec(&dir.call_method1(
+                "read_range",
+                (self.path.as_str(), range.start, range.end),
+            )?)
+        })?;
+        if data.len() != range.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "read_range({:?}, {}, {}) returned {} bytes, expected {}",
+                    self.path,
+                    range.start,
+                    range.end,
+                    data.len(),
+                    range.len()
+                ),
+            ));
+        }
+        Ok(OwnedBytes::new(data))
+    }
+}
+
+/// Streams a file to the writer object `open_write` returned: `write()` for
+/// each chunk, then `close()` once tantivy terminates the file. A file
+/// dropped without being terminated gets `abort()` instead, if the writer
+/// has one, so a partial file never needs to become visible.
+struct PyFileWriter {
+    /// `None` once closed or aborted.
+    writer: Option<Py<PyAny>>,
+    buffer: Vec<u8>,
+}
+
+impl PyFileWriter {
+    /// Pass the buffered bytes to the Python writer's `write()`.
+    fn send_buffer(&mut self) -> io::Result<()> {
+        let PyFileWriter { writer, buffer } = self;
+        let writer = writer.as_ref().ok_or_else(closed)?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::take(buffer);
+        Python::attach(|py| {
+            writer
+                .call_method1(py, "write", (PyBytes::new(py, &chunk),))
+                .map(drop)
+                .map_err(|e| to_io_error(py, e))
+        })
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::other("write to a file that was already closed")
+}
+
+impl Write for PyFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.writer.is_none() {
+            return Err(closed());
+        }
+        self.buffer.extend_from_slice(buf);
+        if self.buffer.len() >= WRITE_CHUNK {
+            self.send_buffer()?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // Nothing to do: the file becomes visible only when closed.
+        Ok(())
+    }
+}
+
+impl TerminatingWrite for PyFileWriter {
+    fn terminate_ref(&mut self, _: AntiCallToken) -> io::Result<()> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
+        self.send_buffer()?;
+        let writer = self.writer.take().expect("checked above");
+        Python::attach(|py| {
+            writer
+                .call_method0(py, "close")
+                .map(drop)
+                .map_err(|e| to_io_error(py, e))
+        })
+    }
+}
+
+impl Drop for PyFileWriter {
+    fn drop(&mut self) {
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        Python::try_attach(|py| {
+            let writer = writer.bind(py);
+            if writer.hasattr("abort").unwrap_or(false) {
+                if let Err(e) = writer.call_method0("abort") {
+                    eprintln!(
+                        "tantivy: failed to abort an unfinished file: {e}"
+                    );
+                }
+            }
+        });
+    }
+}

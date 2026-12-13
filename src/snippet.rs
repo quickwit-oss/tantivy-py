@@ -73,7 +73,6 @@ pub(crate) struct SnippetGenerator {
 impl SnippetGenerator {
     #[staticmethod]
     pub fn create(
-        py: Python,
         searcher: &crate::Searcher,
         query: &crate::Query,
         schema: &crate::Schema,
@@ -84,16 +83,12 @@ impl SnippetGenerator {
             .get_field(field_name)
             .or(Err("field not found"))
             .map_err(to_pyerr)?;
-        // Reads term statistics from the index, which may be remote.
-        let generator = py
-            .detach(|| {
-                tv::snippet::SnippetGenerator::create(
-                    &searcher.inner,
-                    query.get(),
-                    field,
-                )
-            })
-            .map_err(to_pyerr)?;
+        let generator = tv::snippet::SnippetGenerator::create(
+            &searcher.inner,
+            query.get(),
+            field,
+        )
+        .map_err(to_pyerr)?;
 
         Ok(SnippetGenerator {
             field_name: field_name.to_string(),

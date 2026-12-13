@@ -1,10 +1,13 @@
 import datetime
+import os
 from enum import Enum
 from types import TracebackType
 from typing import Any, Optional, Sequence, TypeAlias, TypeVar, Union
 from typing_extensions import Self
 
-from .credential_provider import CredentialProviderFunction
+from .directory import Directory
+
+IndexPath: TypeAlias = Union[str, "os.PathLike[str]", Directory]
 
 
 class Schema:
@@ -554,21 +557,15 @@ class Index:
     def __new__(
         cls,
         schema: Schema,
-        path: Optional[str] = None,
+        path: Optional[IndexPath] = None,
         reuse: bool = True,
         sort_by_field: Optional[str] = None,
         sort_order: Order = Order.Asc,
-        storage_options: Optional[dict[str, str]] = None,
-        credential_provider: Optional[CredentialProviderFunction] = None,
     ) -> Index:
         pass
 
     @staticmethod
-    def open(
-        path: str,
-        storage_options: Optional[dict[str, str]] = None,
-        credential_provider: Optional[CredentialProviderFunction] = None,
-    ) -> Index:
+    def open(path: IndexPath) -> Index:
         pass
 
     def writer(self, heap_size: int = 128_000_000, num_threads: int = 0) -> IndexWriter:
@@ -583,19 +580,11 @@ class Index:
         pass
 
     @staticmethod
-    def exists(
-        path: str,
-        storage_options: Optional[dict[str, str]] = None,
-        credential_provider: Optional[CredentialProviderFunction] = None,
-    ) -> bool:
+    def exists(path: IndexPath) -> bool:
         pass
 
     @staticmethod
-    def is_compatible(
-        path: str,
-        storage_options: Optional[dict[str, str]] = None,
-        credential_provider: Optional[CredentialProviderFunction] = None,
-    ) -> bool:
+    def is_compatible(path: IndexPath) -> bool:
         pass
 
     @property
