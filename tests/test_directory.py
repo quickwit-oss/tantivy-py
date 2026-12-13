@@ -220,23 +220,141 @@ def test_many_threads_merges_and_garbage_collection(directory):
     assert any(call[0] == "delete" for call in directory.calls)
 
 
-def test_large_files_are_streamed_in_chunks(directory):
-    chunk_sizes = []
+CHUNK = 1024 * 1024
 
-    class CountingWriter(MemoryWriter):
-        def write(self, data):
-            chunk_sizes.append(len(data))
-            super().write(data)
 
-    directory.open_write = lambda path: CountingWriter(directory, path)
-    index = Index(_schema(), path=directory)
+class RecordingDirectory(MemoryDirectory):
+    """Records the size of every write(), per file."""
+
+    def __init__(self):
+        super().__init__()
+        self.writes = {}
+
+    def open_write(self, path):
+        directory = self
+        sizes = self.writes.setdefault(path, [])
+
+        class Recording(MemoryWriter):
+            def write(self, data):
+                sizes.append(len(data))
+                super().write(data)
+
+        return Recording(directory, path)
+
+
+def test_large_file_is_streamed_in_bounded_chunks():
+    # 5 MB of incompressible bytes in one stored field: the .store file must
+    # arrive in several write() calls of at most 1 MiB, and read back intact.
+    directory = RecordingDirectory()
+    schema = SchemaBuilder().add_bytes_field("data", stored=True).build()
+    payload = os.urandom(5_000_000)
+    index = Index(schema, path=directory)
     writer = index.writer(50_000_000, 1)
-    for i in range(3000):
-        writer.add_document(Document(title=f"t{i}", body="word " * 300, n=i))
+    writer.add_document(Document(data=payload))
     writer.commit()
     writer.wait_merging_threads()
-    assert max(chunk_sizes) <= 2 * 1024 * 1024
-    assert len(chunk_sizes) > 1
+
+    store = [p for p in directory.writes if p.endswith(".store")]
+    assert len(store) == 1
+    sizes = directory.writes[store[0]]
+    assert len(sizes) >= 5, sizes
+    assert max(max(s) for s in directory.writes.values()) <= CHUNK
+    assert sum(sizes) == len(directory.files[store[0]])
+
+    reopened = Index.open(directory)
+    searcher = reopened.searcher()
+    assert searcher.doc(tantivy_doc_address(0, 0))["data"] == [payload]
+
+
+def tantivy_doc_address(segment_ord, doc):
+    from tantivy import DocAddress
+
+    return DocAddress(segment_ord, doc)
+
+
+def _failing_store_writes(directory, write):
+    """A copy of `directory` whose writers call `write(writer, data)` for
+    .store files, and record aborted files."""
+
+    class Failing(MemoryDirectory):
+        def open_write(self, path):
+            writer = MemoryWriter(self, path)
+            if path.endswith(".store"):
+                writer.write = lambda data: write(writer, data)
+            return writer
+
+    failing = Failing()
+    failing.files = directory.files
+    failing.locks = directory.locks
+    return failing
+
+
+def _commit_fails_and_index_is_unchanged(directory, broken, match):
+    _add(Index(_schema(), path=directory), "kept")
+    meta_before = directory.files["meta.json"]
+
+    index = Index.open(broken)
+    writer = index.writer(15_000_000, 1)
+    writer.add_document(Document(title="lost", body="body", n=1))
+    with pytest.raises(ValueError, match=match):
+        writer.commit()
+    del writer
+
+    # No commit was published, the half-written file was aborted rather
+    # than closed, and the index still opens with its previous contents.
+    assert directory.files["meta.json"] == meta_before
+    assert any(p.endswith(".store") for p in broken.aborted)
+    assert not any(
+        p.endswith(".store") and p in directory.files and p in broken.aborted
+        for p in directory.files
+    )
+    assert _titles(Index.open(directory)) == ["kept"]
+
+
+def test_short_write_fails_the_commit(directory):
+    def short(writer, data):
+        writer.chunks.append(bytes(data[:-1]))
+        return len(data) - 1
+
+    _commit_fails_and_index_is_unchanged(
+        directory,
+        _failing_store_writes(directory, short),
+        r"wrote \d+ of \d+ bytes",
+    )
+
+
+def test_write_exception_fails_the_commit(directory):
+    def full(writer, data):
+        raise OSError("no space left on device")
+
+    _commit_fails_and_index_is_unchanged(
+        directory,
+        _failing_store_writes(directory, full),
+        "no space left on device",
+    )
+
+
+def test_write_must_return_none_or_the_length(directory):
+    def wrong(writer, data):
+        writer.chunks.append(bytes(data))
+        return "ok"
+
+    _commit_fails_and_index_is_unchanged(
+        directory,
+        _failing_store_writes(directory, wrong),
+        "must return None or the number of bytes",
+    )
+
+
+def test_write_may_return_the_byte_count(directory):
+    # Like a Python file object's write().
+    def counting(writer, data):
+        writer.chunks.append(bytes(data))
+        return len(data)
+
+    counted = _failing_store_writes(directory, counting)
+    _add(Index(_schema(), path=counted), "one", "two")
+    assert _titles(Index.open(counted)) == ["one", "two"]
 
 
 def test_fast_fields_snippets_and_explain(directory):

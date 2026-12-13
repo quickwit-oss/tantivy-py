@@ -56,8 +56,13 @@ class FileWriter(Protocol):
     never modified afterwards.
     """
 
-    def write(self, data: bytes) -> None:
-        """Append ``data``. Called with chunks of up to about 1 MiB."""
+    def write(self, data: bytes) -> Optional[int]:
+        """Append all of ``data``, a chunk of at most 1 MiB.
+
+        Return None, or ``len(data)`` as a Python file object would. Anything
+        else, including a shorter count, fails the write, and with it the
+        commit; so does raising. A file with a failed write is never closed.
+        """
 
     def close(self) -> None:
         """Finish the file and make it visible. Called once."""

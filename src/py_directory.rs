@@ -300,6 +300,7 @@ impl Directory for PyDirectory {
         Ok(BufWriter::new(Box::new(PyFileWriter {
             writer: Some(writer),
             buffer: Vec::new(),
+            failed: false,
         })))
     }
 
@@ -444,30 +445,76 @@ impl FileHandle for PyFileHandle {
 }
 
 /// Streams a file to the writer object `open_write` returned: `write()` for
-/// each chunk, then `close()` once tantivy terminates the file. A file
-/// dropped without being terminated gets `abort()` instead, if the writer
-/// has one, so a partial file never needs to become visible.
+/// each chunk of at most `WRITE_CHUNK` bytes, then `close()` once tantivy
+/// terminates the file. A file dropped without being terminated, or whose
+/// writing failed, gets `abort()` instead, if the writer has one, and is
+/// never closed, so a partial file is never published.
 struct PyFileWriter {
     /// `None` once closed or aborted.
     writer: Option<Py<PyAny>>,
     buffer: Vec<u8>,
+    /// Set when a `write()` failed: the file can no longer be completed.
+    failed: bool,
 }
 
 impl PyFileWriter {
-    /// Pass the buffered bytes to the Python writer's `write()`.
+    /// Pass the buffered bytes (at most `WRITE_CHUNK`) to `write()`.
     fn send_buffer(&mut self) -> io::Result<()> {
-        let PyFileWriter { writer, buffer } = self;
-        let writer = writer.as_ref().ok_or_else(closed)?;
-        if buffer.is_empty() {
+        if self.buffer.is_empty() {
             return Ok(());
         }
-        let chunk = std::mem::take(buffer);
-        with_gil(|py| {
-            writer
+        let chunk = std::mem::take(&mut self.buffer);
+        let writer = self.writer.as_ref().ok_or_else(closed)?;
+        let result = with_gil(|py| {
+            let returned = writer
                 .call_method1(py, "write", (PyBytes::new(py, &chunk),))
-                .map(drop)
-                .map_err(|e| to_io_error(py, e))
-        })?
+                .map_err(|e| to_io_error(py, e))?;
+            check_written(returned.bind(py), chunk.len())
+        })
+        .and_then(|result| result);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn check_usable(&self) -> io::Result<()> {
+        if self.writer.is_none() {
+            return Err(closed());
+        }
+        if self.failed {
+            return Err(io::Error::other(
+                "an earlier write() to this file failed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `write()` may return None (it wrote everything or raised) or the number
+/// of bytes written, which must be the whole chunk: a short write would
+/// silently corrupt the index.
+fn check_written(returned: &Bound<'_, PyAny>, len: usize) -> io::Result<()> {
+    if returned.is_none() {
+        return Ok(());
+    }
+    match returned.extract::<usize>() {
+        Ok(written) if written == len => Ok(()),
+        Ok(written) => Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            format!(
+                "write() wrote {written} of {len} bytes; it must write the \
+                 whole chunk (return None or {len}) or raise"
+            ),
+        )),
+        Err(_) => Err(io::Error::other(format!(
+            "write() returned {}; it must return None or the number of bytes \
+             written",
+            returned
+                .repr()
+                .map(|r| r.to_string())
+                .unwrap_or_else(|_| "an unprintable value".into())
+        ))),
     }
 }
 
@@ -477,12 +524,17 @@ fn closed() -> io::Error {
 
 impl Write for PyFileWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.writer.is_none() {
-            return Err(closed());
-        }
-        self.buffer.extend_from_slice(buf);
-        if self.buffer.len() >= WRITE_CHUNK {
-            self.send_buffer()?;
+        self.check_usable()?;
+        // Fill the buffer up to WRITE_CHUNK at a time, so no call to Python
+        // receives more than that, however large `buf` is.
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let take = (WRITE_CHUNK - self.buffer.len()).min(rest.len());
+            self.buffer.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.buffer.len() == WRITE_CHUNK {
+                self.send_buffer()?;
+            }
         }
         Ok(buf.len())
     }
@@ -498,6 +550,8 @@ impl TerminatingWrite for PyFileWriter {
         if self.writer.is_none() {
             return Ok(());
         }
+        // Never close a file with a failed write: Drop aborts it instead.
+        self.check_usable()?;
         self.send_buffer()?;
         let writer = self.writer.take().expect("checked above");
         with_gil(|py| {

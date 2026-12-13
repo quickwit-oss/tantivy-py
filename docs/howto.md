@@ -32,7 +32,7 @@ index's root, such as `meta.json`.
 | `delete(path)` | Delete a file; raise `FileNotFoundError` if missing. |
 | `atomic_read(path) -> bytes` | A whole (small) file; raise `FileNotFoundError` if missing. |
 | `atomic_write(path, data)` | Replace a file atomically. Writing `meta.json` is a commit. |
-| `open_write(path) -> writer` | Start a new file. The writer gets `write(data)` calls, then `close()`, after which the file must be visible. An optional `abort()` is called instead if tantivy abandons the file. |
+| `open_write(path) -> writer` | Start a new file. The writer gets `write(data)` calls with chunks of at most 1 MiB, each returning `None` or `len(data)`, then `close()`, after which the file must be visible. An optional `abort()` is called instead if tantivy abandons the file or a write failed. |
 | `acquire_lock(path) -> handle or None` | Take a lock without waiting, returning a handle with `release()`, or `None` if it is held elsewhere. |
 
 tantivy calls these from several threads at once, so they must be
