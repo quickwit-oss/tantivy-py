@@ -20,14 +20,18 @@ use std::{
     io::{self, BufWriter, Write},
     ops::Range,
     path::Path,
-    sync::Arc,
-    thread,
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
 };
 
 use pyo3::{
     exceptions::{PyFileExistsError, PyFileNotFoundError, PyPermissionError},
     prelude::*,
+    sync::PyOnceLock,
     types::PyBytes,
 };
 use tantivy::{
@@ -64,6 +68,93 @@ const LOCK_RETRY_WAIT: Duration = Duration::from_millis(100);
 
 const META_FILEPATH: &str = "meta.json";
 
+/// Interpreter shutdown.
+///
+/// tantivy calls the directory from threads it does not join: in
+/// particular, each commit spawns a `watch-callbacks` thread that reloads
+/// readers, which opens the new segment files through the directory. If the
+/// process exits just after a commit, such a thread can try to take the GIL
+/// while CPython is finalising, which crashes the process (a segmentation
+/// fault, or "Fatal Python error: gilstate_tss_set").
+///
+/// So the first Python directory registers an `atexit` hook, which runs
+/// before finalisation starts. It sets `SHUTTING_DOWN`, then releases the GIL
+/// and waits for callbacks already running to finish. From then on,
+/// callbacks from any thread other than the one running the shutdown fail
+/// with an error instead of entering Python. That thread may still call in,
+/// so objects it drops during shutdown (a writer releasing its lock) still
+/// reach the directory.
+mod shutdown {
+    use super::*;
+
+    static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    static SHUTDOWN_THREAD: OnceLock<ThreadId> = OnceLock::new();
+    static HOOK: PyOnceLock<()> = PyOnceLock::new();
+
+    /// Longest the shutdown hook waits for running callbacks.
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Register the shutdown hook, once per process.
+    pub(super) fn register(py: Python<'_>) -> PyResult<()> {
+        HOOK.get_or_try_init(py, || {
+            let hook = wrap_pyfunction!(stop_directory_callbacks, py)?;
+            py.import("atexit")?.call_method1("register", (hook,))?;
+            Ok::<_, PyErr>(())
+        })?;
+        Ok(())
+    }
+
+    #[pyfunction]
+    fn stop_directory_callbacks(py: Python<'_>) {
+        let _ = SHUTDOWN_THREAD.set(thread::current().id());
+        SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        // Running callbacks may need the GIL to finish.
+        py.detach(|| {
+            let deadline = Instant::now() + DRAIN_TIMEOUT;
+            while IN_FLIGHT.load(Ordering::SeqCst) > 0
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
+
+    /// Marks a callback as running; refused once shutdown has begun.
+    pub(super) struct InFlight(());
+
+    impl InFlight {
+        pub(super) fn enter() -> io::Result<Self> {
+            // Count first, then check: the hook sets the flag first, then
+            // waits for the count, so a callback is either refused or
+            // waited for.
+            IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+            let guard = InFlight(());
+            if SHUTTING_DOWN.load(Ordering::SeqCst)
+                && SHUTDOWN_THREAD.get() != Some(&thread::current().id())
+            {
+                return Err(io::Error::other(
+                    "the Python interpreter is shutting down",
+                ));
+            }
+            Ok(guard)
+        }
+    }
+
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Run `f` with the GIL, unless the interpreter is shutting down; see
+/// `shutdown`. Every call from the adapter into Python goes through here.
+fn with_gil<T>(f: impl FnOnce(Python<'_>) -> T) -> io::Result<T> {
+    let _running = shutdown::InFlight::enter()?;
+    Ok(Python::attach(f))
+}
+
 #[derive(Clone)]
 pub(crate) struct PyDirectory {
     inner: Arc<Py<PyAny>>,
@@ -87,6 +178,7 @@ impl PyDirectory {
         if !missing.is_empty() {
             return Err(not_a_directory(obj, &missing, REQUIRED_METHODS.len()));
         }
+        shutdown::register(obj.py())?;
         Ok(PyDirectory {
             inner: Arc::new(obj.clone().unbind()),
             name: obj.repr()?.to_string().into(),
@@ -100,9 +192,7 @@ impl PyDirectory {
         &self,
         f: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>,
     ) -> io::Result<T> {
-        Python::attach(|py| {
-            f(self.inner.bind(py)).map_err(|e| to_io_error(py, e))
-        })
+        with_gil(|py| f(self.inner.bind(py)).map_err(|e| to_io_error(py, e)))?
     }
 }
 
@@ -283,13 +373,21 @@ struct PyLock {
 
 impl Drop for PyLock {
     fn drop(&mut self) {
-        // `try_attach`: if the interpreter is shutting down there is nobody
-        // left to release the lock for.
-        Python::try_attach(|py| {
-            if let Err(e) = self.handle.call_method0(py, "release") {
-                eprintln!("tantivy: failed to release directory lock: {e}");
-            }
+        let released = with_gil(|py| {
+            self.handle
+                .call_method0(py, "release")
+                .map(drop)
+                .map_err(|e| e.to_string())
         });
+        match released {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("tantivy: failed to release directory lock: {e}")
+            }
+            Err(e) => {
+                eprintln!("tantivy: could not release directory lock: {e}")
+            }
+        }
     }
 }
 
@@ -353,12 +451,12 @@ impl PyFileWriter {
             return Ok(());
         }
         let chunk = std::mem::take(buffer);
-        Python::attach(|py| {
+        with_gil(|py| {
             writer
                 .call_method1(py, "write", (PyBytes::new(py, &chunk),))
                 .map(drop)
                 .map_err(|e| to_io_error(py, e))
-        })
+        })?
     }
 }
 
@@ -391,12 +489,12 @@ impl TerminatingWrite for PyFileWriter {
         }
         self.send_buffer()?;
         let writer = self.writer.take().expect("checked above");
-        Python::attach(|py| {
+        with_gil(|py| {
             writer
                 .call_method0(py, "close")
                 .map(drop)
                 .map_err(|e| to_io_error(py, e))
-        })
+        })?
     }
 }
 
@@ -405,7 +503,9 @@ impl Drop for PyFileWriter {
         let Some(writer) = self.writer.take() else {
             return;
         };
-        Python::try_attach(|py| {
+        // An error here (including shutdown) leaves the file unfinished,
+        // which it already is; there is no caller to report it to.
+        let _ = with_gil(|py| {
             let writer = writer.bind(py);
             if writer.hasattr("abort").unwrap_or(false) {
                 if let Err(e) = writer.call_method0("abort") {

@@ -5,7 +5,10 @@ protocol, the kind of thing a separate package would provide for object
 storage.
 """
 
+import os
 import pathlib
+import subprocess
+import sys
 import threading
 import time
 
@@ -312,3 +315,36 @@ def test_pathlib_paths_still_work(tmp_path: pathlib.Path):
     assert Index.exists(tmp_path)
     assert _titles(Index.open(tmp_path)) == ["on disk"]
     assert Index.is_compatible(str(tmp_path))
+
+
+# Exits right after committing, while the reader-reload threads tantivy
+# starts on each commit are still calling into the directory.
+_EXIT_AFTER_COMMITS = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import test_directory as t
+
+index = t.Index(t._schema(), path=t.StrictMemoryDirectory())
+writer = index.writer(15_000_000, 1)
+for i in range(20):
+    writer.add_document(t.Document(title=f"doc {i}", body="body", n=i))
+    writer.commit()
+"""
+
+
+def test_process_exits_cleanly_after_commits():
+    # Regression test: reload threads entering Python while the interpreter
+    # finalised crashed the process (SIGSEGV, or "Fatal Python error:
+    # gilstate_tss_set") after all work had succeeded. It was intermittent,
+    # so run several fresh processes and check every exit status.
+    here = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(10):
+        result = subprocess.run(
+            [sys.executable, "-c", _EXIT_AFTER_COMMITS, here],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, (
+            f"exit status {result.returncode}\n{result.stderr[-2000:]}"
+        )
