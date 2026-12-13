@@ -18,15 +18,41 @@ from __future__ import annotations
 
 from typing import Optional, Protocol, runtime_checkable
 
-__all__ = ["Directory", "DirectoryLock", "FileWriter"]
+__all__ = ["Directory", "DirectoryLock", "FileReader", "FileWriter"]
+
+
+@runtime_checkable
+class FileReader(Protocol):
+    """An open file, returned by ``Directory.open_read``.
+
+    tantivy keeps the reader for as long as it uses the file, which can be
+    after the file is deleted or its name reused: a searcher opened before a
+    merge keeps reading the segments it started with. So a reader must keep
+    returning the same bytes for its whole life, whatever happens to the
+    path. An in-memory directory can hold a reference to the immutable
+    bytes; other backends can keep a file descriptor open or pin an object
+    version.
+    """
+
+    def size(self) -> int:
+        """Size of the file in bytes."""
+
+    def read_range(self, start: int, end: int) -> bytes:
+        """Bytes ``start`` to ``end`` (exclusive) of the file.
+
+        Must return exactly ``end - start`` bytes. Searches make many small
+        reads, so a directory over slow storage will usually want to cache
+        them; index files never change once written, which makes caching
+        safe. tantivy-py does no caching of its own.
+        """
 
 
 @runtime_checkable
 class FileWriter(Protocol):
     """A file being written, returned by ``Directory.open_write``.
 
-    The file must not become visible (to ``exists``, ``file_size`` or
-    ``read_range``) until ``close`` returns. Index files are written once and
+    The file must not become visible (to ``exists`` or ``open_read``) until
+    ``close`` returns. Index files are written once and
     never modified afterwards.
     """
 
@@ -57,16 +83,8 @@ class DirectoryLock(Protocol):
 class Directory(Protocol):
     """Storage for one index."""
 
-    def file_size(self, path: str) -> int:
-        """Size of the file in bytes. Raises FileNotFoundError if missing."""
-
-    def read_range(self, path: str, start: int, end: int) -> bytes:
-        """Bytes ``start`` to ``end`` (exclusive) of the file.
-
-        Must return exactly ``end - start`` bytes. Searches make many small
-        reads, so a remote directory will usually want to cache them; index
-        files never change once written, which makes caching safe.
-        """
+    def open_read(self, path: str) -> FileReader:
+        """Open a file for reading. Raises FileNotFoundError if missing."""
 
     def exists(self, path: str) -> bool:
         """Whether the file exists."""

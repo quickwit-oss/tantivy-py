@@ -29,15 +29,14 @@ class MemoryDirectory:
         with self.mutex:
             self.calls.append(call)
 
-    def file_size(self, path):
-        self._log("file_size", path)
+    def open_read(self, path):
+        self._log("open_read", path)
         with self.mutex:
-            return len(self.files[path])  # KeyError is not FileNotFoundError
-
-    def read_range(self, path, start, end):
-        self._log("read_range", path, start, end)
-        with self.mutex:
-            return self.files[path][start:end]
+            if path not in self.files:
+                raise FileNotFoundError(path)
+            # The reader holds the immutable bytes, so it keeps working after
+            # the file is deleted or its name reused.
+            return MemoryReader(self, self.files[path])
 
     def exists(self, path):
         with self.mutex:
@@ -71,6 +70,19 @@ class MemoryDirectory:
         return MemoryLock(self, path)
 
 
+class MemoryReader:
+    def __init__(self, directory, data):
+        self.directory = directory
+        self.data = data
+
+    def size(self):
+        return len(self.data)
+
+    def read_range(self, start, end):
+        self.directory._log("read_range", start, end)
+        return self.data[start:end]
+
+
 class MemoryWriter:
     def __init__(self, directory, path):
         self.directory = directory
@@ -96,16 +108,6 @@ class MemoryLock:
     def release(self):
         with self.directory.mutex:
             self.directory.locks.discard(self.path)
-
-
-class StrictMemoryDirectory(MemoryDirectory):
-    """Raises FileNotFoundError for missing files, as the protocol asks."""
-
-    def file_size(self, path):
-        try:
-            return super().file_size(path)
-        except KeyError:
-            raise FileNotFoundError(path) from None
 
 
 def _schema():
@@ -134,7 +136,7 @@ def _titles(index, query="body", limit=1000):
 
 @pytest.fixture
 def directory():
-    return StrictMemoryDirectory()
+    return MemoryDirectory()
 
 
 def test_reference_directory_satisfies_the_protocols(directory):
@@ -255,43 +257,92 @@ def test_fast_fields_snippets_and_explain(directory):
     assert query.explain(searcher, addrs[0]).to_json()
 
 
-def test_python_errors_reach_the_caller(directory):
-    index = Index(_schema(), path=directory)
-    _add(index, "one")
+def _with_reader(directory, reader_class):
+    """A copy of `directory` whose open_read returns `reader_class`."""
 
-    class Broken(StrictMemoryDirectory):
-        def read_range(self, path, start, end):
+    class Wrapped(MemoryDirectory):
+        def open_read(self, path):
+            return reader_class(self, super().open_read(path).data)
+
+    wrapped = Wrapped()
+    wrapped.files = directory.files
+    return wrapped
+
+
+def test_python_errors_reach_the_caller(directory):
+    _add(Index(_schema(), path=directory), "one")
+
+    class Broken(MemoryReader):
+        def read_range(self, start, end):
             raise RuntimeError("storage is down")
 
-    broken = Broken()
-    broken.files = directory.files
     with pytest.raises(ValueError, match="RuntimeError: storage is down"):
-        _titles(Index.open(broken))
+        _titles(Index.open(_with_reader(directory, Broken)))
 
 
-def test_missing_file_must_be_reported_as_file_not_found():
-    # A KeyError instead of FileNotFoundError is surfaced, not mistaken for
-    # a missing file.
-    loose = MemoryDirectory()
-    index = Index(_schema(), path=loose)
-    _add(index, "one")
+def test_missing_file_must_be_reported_as_file_not_found(directory):
+    # Any other exception is surfaced, not mistaken for a missing file.
+    _add(Index(_schema(), path=directory), "one")
+
+    class Loose(MemoryDirectory):
+        def open_read(self, path):
+            return MemoryReader(self, self.files[path])  # KeyError
+
+    loose = Loose()
+    loose.files = directory.files
     del loose.files[next(p for p in loose.files if p.endswith(".idx"))]
     with pytest.raises(ValueError, match="KeyError"):
         Index.open(loose)
 
 
 def test_short_read_is_an_error(directory):
-    index = Index(_schema(), path=directory)
-    _add(index, "one")
+    _add(Index(_schema(), path=directory), "one")
 
-    class Short(StrictMemoryDirectory):
-        def read_range(self, path, start, end):
-            return super().read_range(path, start, end)[:-1] if end - start > 1 else b"x"
+    class Short(MemoryReader):
+        def read_range(self, start, end):
+            return super().read_range(start, end)[: max(0, end - start - 1)]
 
-    short = Short()
-    short.files = directory.files
     with pytest.raises(ValueError, match="returned .* bytes, expected"):
-        _titles(Index.open(short))
+        _titles(Index.open(_with_reader(directory, Short)))
+
+
+def test_old_searcher_survives_gc(directory):
+    # tantivy's Directory::delete contract: deleting a file leaves existing
+    # readers of it usable. (Test from the review of #772.)
+    first = Index(_schema(), path=directory)
+    _add(first, "first")
+    first.reload()
+    searcher = first.searcher()
+    query = first.parse_query("first", ["title"])
+    addr = searcher.search(query, 1).hits[0][1]
+
+    second = Index.open(directory)
+    writer = second.writer(15_000_000, 1)
+    writer.delete_all_documents()
+    writer.commit()
+    second.reload()
+    writer.garbage_collect_files()
+    writer.wait_merging_threads()
+
+    # The segment's files really were deleted...
+    assert not any(p.endswith(".store") for p in directory.files)
+    # ...and the old searcher still reads them.
+    assert searcher.doc(addr)["title"] == ["first"]
+
+
+def test_old_searcher_survives_gc_on_disk(tmp_path):
+    # The same sequence against the filesystem, for comparison.
+    first = Index(_schema(), path=str(tmp_path))
+    _add(first, "first")
+    first.reload()
+    searcher = first.searcher()
+    addr = searcher.search(first.parse_query("first", ["title"]), 1).hits[0][1]
+    writer = Index.open(str(tmp_path)).writer(15_000_000, 1)
+    writer.delete_all_documents()
+    writer.commit()
+    writer.garbage_collect_files()
+    writer.wait_merging_threads()
+    assert searcher.doc(addr)["title"] == ["first"]
 
 
 def test_object_without_the_methods_is_rejected():
@@ -301,7 +352,7 @@ def test_object_without_the_methods_is_rejected():
 
     with pytest.raises(
         TypeError, match="NotADirectory is not a complete tantivy.Directory: "
-        "it is missing file_size, read_range"
+        "it is missing open_read, delete"
     ):
         Index(_schema(), path=NotADirectory())
     for wrong in (42, None, b"/tmp"):
@@ -324,7 +375,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import test_directory as t
 
-index = t.Index(t._schema(), path=t.StrictMemoryDirectory())
+index = t.Index(t._schema(), path=t.MemoryDirectory())
 writer = index.writer(15_000_000, 1)
 for i in range(20):
     writer.add_document(t.Document(title=f"doc {i}", body="body", n=i))

@@ -47,9 +47,8 @@ use tantivy::{
 use crate::directory::not_a_directory;
 
 /// The methods a directory object must have; see `tantivy.Directory`.
-const REQUIRED_METHODS: [&str; 8] = [
-    "file_size",
-    "read_range",
+const REQUIRED_METHODS: [&str; 7] = [
+    "open_read",
     "exists",
     "delete",
     "atomic_read",
@@ -242,13 +241,15 @@ impl Directory for PyDirectory {
             _ => OpenReadError::wrap_io_error(e, path.to_owned()),
         };
         let name = path_str(path).map_err(wrap)?;
-        let len = self
+        let (reader, len) = self
             .call(|dir| {
-                dir.call_method1("file_size", (name,))?.extract::<usize>()
+                let reader = dir.call_method1("open_read", (name,))?;
+                let len = reader.call_method0("size")?.extract::<usize>()?;
+                Ok((reader.unbind(), len))
             })
             .map_err(wrap)?;
         Ok(Arc::new(PyFileHandle {
-            directory: self.clone(),
+            reader,
             path: name.to_owned(),
             len,
         }))
@@ -391,11 +392,21 @@ impl Drop for PyLock {
     }
 }
 
-#[derive(Debug)]
+/// An open file. It keeps the reader `open_read` returned for as long as
+/// tantivy holds the file, which may be after the file is deleted: a
+/// searcher opened before a merge keeps reading the segments it started
+/// with, as tantivy's `Directory::delete` contract requires.
 struct PyFileHandle {
-    directory: PyDirectory,
+    reader: Py<PyAny>,
+    /// For error messages.
     path: String,
     len: usize,
+}
+
+impl fmt::Debug for PyFileHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PyFileHandle({:?}, {} bytes)", self.path, self.len)
+    }
 }
 
 impl HasLen for PyFileHandle {
@@ -409,20 +420,20 @@ impl FileHandle for PyFileHandle {
         if range.is_empty() {
             return Ok(OwnedBytes::empty());
         }
-        let data = self.directory.call(|dir| {
-            to_vec(&dir.call_method1(
-                "read_range",
-                (self.path.as_str(), range.start, range.end),
-            )?)
-        })?;
+        let data = with_gil(|py| {
+            self.reader
+                .call_method1(py, "read_range", (range.start, range.end))
+                .and_then(|data| to_vec(data.bind(py)))
+                .map_err(|e| to_io_error(py, e))
+        })??;
         if data.len() != range.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!(
-                    "read_range({:?}, {}, {}) returned {} bytes, expected {}",
-                    self.path,
+                    "read_range({}, {}) on {:?} returned {} bytes, expected {}",
                     range.start,
                     range.end,
+                    self.path,
                     data.len(),
                     range.len()
                 ),

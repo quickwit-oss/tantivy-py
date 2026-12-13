@@ -27,8 +27,7 @@ index's root, such as `meta.json`.
 
 | Method | Does |
 |--------|------|
-| `file_size(path) -> int` | Size of a file; raise `FileNotFoundError` if missing. |
-| `read_range(path, start, end) -> bytes` | Exactly bytes `start` to `end` of a file. |
+| `open_read(path) -> reader` | Open a file; raise `FileNotFoundError` if missing. The reader has `size()` and `read_range(start, end)`, which returns exactly bytes `start` to `end`. |
 | `exists(path) -> bool` | Whether a file exists. |
 | `delete(path)` | Delete a file; raise `FileNotFoundError` if missing. |
 | `atomic_read(path) -> bytes` | A whole (small) file; raise `FileNotFoundError` if missing. |
@@ -37,8 +36,11 @@ index's root, such as `meta.json`.
 | `acquire_lock(path) -> handle or None` | Take a lock without waiting, returning a handle with `release()`, or `None` if it is held elsewhere. |
 
 tantivy calls these from several threads at once, so they must be
-thread-safe. Index files are written once and never changed, so a directory
-over slow storage can cache reads safely. The writer lock
+thread-safe. A reader must keep returning the same bytes for as long as it
+exists, even after its file is deleted: searchers opened before a merge keep
+reading the segments they started with. Index files are written once and
+never changed, so a directory over slow storage can cache reads safely;
+tantivy-py does no caching itself. The writer lock
 (`.tantivy-writer.lock`) must exclude writers in other processes too if the
 storage is shared.
 
@@ -56,15 +58,21 @@ class MemoryDirectory:
         self.locks = set()
         self.mutex = threading.Lock()
 
-    def file_size(self, path):
+    def open_read(self, path):
         with self.mutex:
             if path not in self.files:
                 raise FileNotFoundError(path)
-            return len(self.files[path])
+            data = self.files[path]
 
-    def read_range(self, path, start, end):
-        with self.mutex:
-            return self.files[path][start:end]
+        # Holds the immutable bytes, so it outlives a deletion.
+        class Reader:
+            def size(self):
+                return len(data)
+
+            def read_range(self, start, end):
+                return data[start:end]
+
+        return Reader()
 
     def exists(self, path):
         with self.mutex:
