@@ -7,7 +7,7 @@ from typing_extensions import Self
 
 from .directory import Directory
 
-IndexPath: TypeAlias = Union[str, "os.PathLike[str]", Directory]
+_IndexPath: TypeAlias = Union[str, "os.PathLike[str]", Directory]
 
 
 class Schema:
@@ -557,7 +557,7 @@ class Index:
     def __new__(
         cls,
         schema: Schema,
-        path: Optional[IndexPath] = None,
+        path: Optional[_IndexPath] = None,
         reuse: bool = True,
         sort_by_field: Optional[str] = None,
         sort_order: Order = Order.Asc,
@@ -565,7 +565,7 @@ class Index:
         pass
 
     @staticmethod
-    def open(path: IndexPath) -> Index:
+    def open(path: _IndexPath) -> Index:
         pass
 
     def writer(self, heap_size: int = 128_000_000, num_threads: int = 0) -> IndexWriter:
@@ -580,11 +580,11 @@ class Index:
         pass
 
     @staticmethod
-    def exists(path: IndexPath) -> bool:
+    def exists(path: _IndexPath) -> bool:
         pass
 
     @staticmethod
-    def is_compatible(path: IndexPath) -> bool:
+    def is_compatible(path: _IndexPath) -> bool:
         pass
 
     @property

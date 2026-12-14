@@ -68,6 +68,7 @@ class MemoryDirectory:
             self.files[path] = bytes(data)
 
     def open_write(self, path):
+        self._log("open_write", path)
         with self.mutex:
             if path in self.files:
                 raise FileExistsError(path)
@@ -151,7 +152,7 @@ class DiskDirectory:
         tmp = self._path(path) + ".tmp"
         with open(tmp, "wb") as f:
             f.write(data)
-        os.replace(tmp, self._path(path))
+        _replace(tmp, self._path(path))
 
     def open_write(self, path):
         if os.path.exists(self._path(path)):
@@ -163,11 +164,26 @@ class DiskDirectory:
             fd = os.open(self._path(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             return None
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            return None  # Windows: the previous holder's file is being deleted
         os.close(fd)
         return DiskLock(self._path(path))
 
     def held_locks(self):
         return sorted(p for p in os.listdir(self.root) if p.endswith(".lock"))
+
+
+def _replace(src, dst):
+    # On Windows, replacing a file another thread has open fails for a moment.
+    for attempt in range(50):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            if os.name != "nt" or attempt == 49:
+                raise
+            time.sleep(0.01)
 
 
 class BytesReader:
@@ -191,7 +207,7 @@ class DiskWriter:
 
     def close(self):
         self.file.close()
-        os.replace(self.path + ".partial", self.path)
+        _replace(self.path + ".partial", self.path)
 
     def abort(self):
         self.file.close()
@@ -268,7 +284,7 @@ def test_writes_do_not_check_exists_first(directory):
     index = Index(_schema(), path=directory)
     directory.calls.clear()
     _add(index, "one")
-    written = {call[1] for call in directory.calls if call[0] == "open_read"}
+    written = {call[1] for call in directory.calls if call[0] == "open_write"}
     assert written, "the commit opened its new files"
     assert not [c for c in directory.calls if c[0] == "exists" and c[1] in written]
 
@@ -287,6 +303,60 @@ def test_create_search_and_reopen(directory):
 
     reopened = Index.open(directory)
     assert _titles(reopened) == ["of mice and men", "old man and the sea"]
+
+
+def test_successful_writes_are_never_aborted(directory):
+    _add(Index(_schema(), path=directory), "one", "two", num_threads=2)
+    assert directory.aborted == []
+
+
+def test_meta_lock_is_retried_while_busy(directory):
+    # tantivy waits for .tantivy-meta.lock by asking again; a directory only
+    # ever answers without waiting.
+    busy = {"count": 3}
+    acquire = directory.acquire_lock
+
+    def acquire_lock(path):
+        if path == ".tantivy-meta.lock" and busy["count"]:
+            busy["count"] -= 1
+            return None
+        return acquire(path)
+
+    directory.acquire_lock = acquire_lock
+    _add(Index(_schema(), path=directory), "one")
+    assert busy["count"] == 0
+    assert _titles(Index.open(directory)) == ["one"]
+
+
+def test_writer_lock_busy_fails_without_waiting(directory):
+    index = Index(_schema(), path=directory)
+    directory.acquire_lock = lambda path: None
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="LockBusy"):
+        index.writer()
+    assert time.monotonic() - started < 1
+
+
+def test_failed_release_is_reported_as_unraisable(directory, monkeypatch):
+    reported = []
+    monkeypatch.setattr(sys, "unraisablehook", reported.append)
+    acquire = directory.acquire_lock
+
+    class Stuck:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def release(self):
+            self.lock.release()
+            raise RuntimeError("cannot release")
+
+    directory.acquire_lock = lambda path: Stuck(acquire(path))
+    index = Index(_schema(), path=directory)
+    index.config_reader("Manual")  # no background reload to wait for
+    _add(index, "one")
+    assert reported
+    assert all(isinstance(r.exc_value, RuntimeError) for r in reported)
+    assert directory.locks == set()
 
 
 def test_reuse_appends_to_existing_index(directory):
@@ -387,7 +457,7 @@ def test_large_file_is_streamed_in_bounded_chunks():
     assert len(store) == 1
     sizes = directory.writes[store[0]]
     assert len(sizes) >= 5, sizes
-    assert max(max(s) for s in directory.writes.values()) <= CHUNK
+    assert max(max(s, default=0) for s in directory.writes.values()) <= CHUNK
     assert sum(sizes) == len(directory.files[store[0]])
 
     reopened = Index.open(directory)
@@ -685,6 +755,15 @@ def test_errors_looking_up_methods_propagate():
         Index(_schema(), path=Raising())
 
 
+def test_repr_is_not_needed_to_report_errors():
+    class Secret:
+        def __repr__(self):
+            raise AssertionError("repr() was called")
+
+    with pytest.raises(TypeError, match="Secret"):
+        Index.open(Secret())
+
+
 def test_directory_repr_is_never_called(directory):
     # repr() can fail or reveal connection details.
     class Secret(MemoryDirectory):
@@ -710,6 +789,18 @@ def test_fspath_errors_propagate():
 
     with pytest.raises(RuntimeError, match="no path today"):
         Index.open(BrokenPath())
+
+
+def test_directory_with_fspath_is_used_as_a_directory():
+    # A directory class may also implement __fspath__ (for logging, say);
+    # having every directory method decides that it is a directory.
+    class Named(MemoryDirectory):
+        def __fspath__(self):
+            raise AssertionError("treated as a path")
+
+    named = Named()
+    _add(Index(_schema(), path=named), "one")
+    assert _titles(Index.open(named)) == ["one"]
 
 
 def test_bytes_fspath_is_rejected():

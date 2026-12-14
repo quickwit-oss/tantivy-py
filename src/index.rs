@@ -537,7 +537,8 @@ impl Index {
     ///
     /// Returns True if an index exists at the given path, False otherwise.
     ///
-    /// Raises OSError if the directory cannot be opened.
+    /// Raises ValueError if the path cannot be opened or the directory
+    /// object fails.
     #[staticmethod]
     fn exists(py: Python, path: &Bound<PyAny>) -> PyResult<bool> {
         let location = IndexLocation::from_py(path)?;

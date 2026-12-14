@@ -16,9 +16,8 @@ only supports python3.
 ## Store an index somewhere other than local disk
 
 `Index`, `Index.open`, `Index.exists` and `Index.is_compatible` take a
-filesystem path (a `str`, or since this release any `os.PathLike` such as
-`pathlib.Path`), or any object implementing the `tantivy.Directory` protocol.
-tantivy then reads and writes the index through that object, which can keep
+filesystem path (a `str` or any `os.PathLike`, such as `pathlib.Path`), or
+any object implementing the `tantivy.Directory` protocol. tantivy then reads and writes the index through that object, which can keep
 the files anywhere: object storage, a database, memory. tantivy-py itself
 only ships the filesystem and in-memory (`path=None`) storage; support for
 other storage belongs in separate packages built on this protocol.
@@ -29,21 +28,21 @@ index's root, such as `meta.json`.
 | Method | Does |
 |--------|------|
 | `open_read(path) -> reader` | Open a file; raise `FileNotFoundError` if missing. The reader has `size()` and `read_range(start, end)`, which returns exactly bytes `start` to `end`. |
-| `exists(path) -> bool` | Whether a file exists. |
+| `exists(path) -> bool` | Whether a file exists. Return `False` only if it is definitely absent; raise on any other error. |
 | `delete(path)` | Delete a file; raise `FileNotFoundError` if missing. |
 | `atomic_read(path) -> bytes` | A whole (small) file; raise `FileNotFoundError` if missing. |
 | `atomic_write(path, data)` | Replace a file atomically. Writing `meta.json` is a commit. |
 | `open_write(path) -> writer` | Start a new file; raise `FileExistsError` if it exists. The writer gets `write(data)` calls with chunks of at most 1 MiB, each returning `None` or `len(data)`, then `close()`, after which the file must be visible. An optional `abort()` is called instead if tantivy abandons the file or a write failed. |
-| `acquire_lock(path) -> handle or None` | Take a lock without waiting, returning a handle with `release()`, or `None` if it is held elsewhere. |
+| `acquire_lock(path) -> handle or None` | Take a lock without waiting, returning a handle with `release()`, or `None` if it is already held (by this process too). |
 
 tantivy calls these from several threads at once, so they must be
 thread-safe. A reader must keep returning the same bytes for as long as it
 exists, even after its file is deleted: searchers opened before a merge keep
 reading the segments they started with. Index files are written once and
 never changed, so a directory over slow storage can cache reads safely;
-tantivy-py does no caching itself. The writer lock
-(`.tantivy-writer.lock`) must exclude writers in other processes too if the
-storage is shared.
+tantivy-py does no caching itself. Locks must exclude other processes too if
+the storage is shared. When `close()` or `atomic_write()` returns, the data
+must be durable and visible to other processes.
 
 A complete in-memory example:
 
@@ -141,24 +140,15 @@ assert searcher.search(reopened.parse_query("sea", ["title"]), 1).count == 1
 assert isinstance(storage, tantivy.Directory)
 ```
 
-`tantivy.Directory`, `tantivy.FileWriter` and `tantivy.DirectoryLock` are
-`typing.Protocol` classes for type checkers; a directory doesn't need to
-inherit from them.
+`tantivy.Directory`, `tantivy.FileReader`, `tantivy.FileWriter` and
+`tantivy.DirectoryLock` are `typing.Protocol` classes for type checkers; a
+directory doesn't need to inherit from them. Their docstrings (see the API
+reference for `tantivy.directory`) give the full contract, including error
+reporting, durability, locking and what happens at interpreter exit.
 
-An `Index` notices commits made through itself straight away. Call
-`index.reload()` to pick up commits made by another process.
-
-At a normal interpreter exit, tantivy-py first waits (for up to 10 seconds)
-for reader reloads started by commits and any call into a directory in
-progress to finish, then stops its background threads from calling into
-Python (other background work, such as a merge, fails without publishing a
-commit), then releases every lock still held, including the
-writer lock of a writer that was never closed. If the process ends
-abnormally (`os._exit()`, SIGKILL, a crash), nothing can be cleaned up: a
-backend whose locks outlive the process needs its own way to recover a lock
-whose holder died, and partial uploads may need the storage's own expiry,
-since `abort()` may never be called. If `close()` raises, tantivy does not
-call `abort()`; the backend cleans up whatever `close()` started.
+A commit made through an `Index` is picked up by its searchers shortly after
+`commit()` returns, in the background. Call `index.reload()` to see it
+straight away, or to pick up commits made by another process.
 
 ## Set up a development environment to work on tantivy-py itself
 

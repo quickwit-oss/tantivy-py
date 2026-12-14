@@ -9,9 +9,26 @@ These classes are ``typing.Protocol`` definitions for type checkers and
 documentation: a directory does not need to inherit from them.
 
 Paths are file names relative to the index's root, such as ``meta.json`` or
-``0b1c....idx``. Report a missing file by raising ``FileNotFoundError``.
+``0b1c....idx``. Names starting with a dot, such as ``.managed.json`` (the
+list of files tantivy created, used to delete unused ones) and the lock
+names, are tantivy's own bookkeeping and are written the same way.
+
+Raise ``FileNotFoundError`` only when a file is definitely missing, and any
+other exception when it cannot be told (a timeout, a permission error): a
+file wrongly reported missing can make tantivy treat a whole index as
+absent. Exceptions raised by these methods reach the caller as the
+``__cause__`` of the ``ValueError`` tantivy raises; ``KeyboardInterrupt`` and
+``SystemExit`` propagate as themselves.
+
+When ``FileWriter.close`` or ``atomic_write`` returns, the data must be
+durable and visible to every other process using the directory: tantivy has
+no separate sync step for a directory object.
+
 tantivy calls these methods from its own threads, often several at once, so
 they must be thread-safe.
+
+Methods added to this protocol in later releases will be optional, so a
+directory written against this version keeps working.
 
 Interpreter shutdown
 --------------------
@@ -106,7 +123,12 @@ class DirectoryLock(Protocol):
     """A held lock, returned by ``Directory.acquire_lock``."""
 
     def release(self) -> None:
-        """Release the lock. Called once, when tantivy no longer needs it."""
+        """Release the lock. Called once, when tantivy no longer needs it.
+
+        There is no caller to raise to: an exception is reported through
+        ``sys.unraisablehook``, as for an error in ``__del__``, and the lock
+        is not asked again.
+        """
 
 
 @runtime_checkable
@@ -117,7 +139,12 @@ class Directory(Protocol):
         """Open a file for reading. Raises FileNotFoundError if missing."""
 
     def exists(self, path: str) -> bool:
-        """Whether the file exists."""
+        """Whether the file exists.
+
+        Return False only if the file is definitely absent, and raise on any
+        error. ``Index(schema, path=directory)`` checks ``meta.json`` this
+        way, and creates a new, empty index if it is reported missing.
+        """
 
     def delete(self, path: str) -> None:
         """Delete the file. Raises FileNotFoundError if it is missing."""
@@ -148,9 +175,14 @@ class Directory(Protocol):
         """Try to take the lock named ``path``, without waiting.
 
         Return a handle whose ``release()`` gives the lock up, or ``None`` if
-        someone else holds it; tantivy retries when it wants to wait. Only
-        one writer may hold ``.tantivy-writer.lock`` at a time, including
-        writers in other processes or on other machines, so a shared
-        directory needs a lock that works across them (for example a
-        conditional create in object storage).
+        it is already held, including by this same process: locks are not
+        reentrant. Locks must exclude other processes, and other machines if
+        they share the storage (for example with a conditional create in
+        object storage). tantivy uses two:
+
+        - ``.tantivy-writer.lock``, held by an ``IndexWriter`` for its whole
+          life. If it is held, ``Index.writer()`` fails straight away.
+        - ``.tantivy-meta.lock``, held briefly while ``meta.json`` is read or
+          replaced. tantivy retries this one for about 10 seconds before
+          failing.
         """

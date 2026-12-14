@@ -27,8 +27,11 @@ impl IndexLocation {
             return Ok(IndexLocation::Path(path.to_str()?.to_owned()));
         }
         // An os.PathLike, resolved as `os.fspath` does. Errors raised by its
-        // `__fspath__` propagate rather than being taken as "not a path".
-        if obj.get_type().hasattr("__fspath__")? {
+        // `__fspath__` propagate rather than being taken as "not a path". An
+        // object that is also a complete directory is used as a directory.
+        if obj.get_type().hasattr("__fspath__")?
+            && !PyDirectory::has_all_methods(obj)?
+        {
             let fspath =
                 obj.py().import("os")?.getattr("fspath")?.call1((obj,))?;
             return match fspath.cast::<PyString>() {

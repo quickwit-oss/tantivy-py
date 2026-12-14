@@ -321,6 +321,17 @@ impl fmt::Debug for PyDirectory {
 }
 
 impl PyDirectory {
+    /// Whether `obj` has every method a directory needs. Decides between a
+    /// directory and an `os.PathLike` for an object that is both.
+    pub(crate) fn has_all_methods(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+        for method in REQUIRED_METHODS {
+            if !obj.hasattr(method)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn new(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut missing = Vec::new();
         let mut not_callable = Vec::new();
@@ -619,7 +630,9 @@ impl HeldLock {
             return;
         }
         if let Err(e) = handle.call_method0(py, "release") {
-            eprintln!("tantivy: failed to release directory lock: {e}");
+            // Nothing to return it to: report it as Python does an error in
+            // a __del__ method.
+            e.write_unraisable(py, Some(handle.bind(py)));
         }
     }
 }
