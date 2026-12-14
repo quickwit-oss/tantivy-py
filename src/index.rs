@@ -72,7 +72,16 @@ impl Drop for IndexWriter {
     /// call back into Python, so holding the GIL while joining them would
     /// deadlock. Release it for the duration.
     fn drop(&mut self) {
-        if let Some(writer) = self.inner_index_writer.take() {
+        let Some(writer) = self.inner_index_writer.take() else {
+            return;
+        };
+        if crate::py_directory::in_directory_call() {
+            // Python dropped the writer while running a directory method,
+            // for example by garbage collection, possibly on one of this
+            // writer's own threads, which joining would wait on forever.
+            // Drop it elsewhere instead.
+            std::thread::spawn(move || drop(writer));
+        } else {
             Python::attach(|py| py.detach(move || drop(writer)));
         }
     }

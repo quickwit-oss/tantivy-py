@@ -75,10 +75,11 @@ const META_FILEPATH: &str = "meta.json";
 /// tantivy calls the directory from threads it does not join. Each commit
 /// spawns a `watch-callbacks` thread that reloads readers, which takes the
 /// meta lock and reads `meta.json` and the new segments through the
-/// directory; a live writer's merge threads do the same. A thread that takes
-/// the GIL while CPython finalises crashes the process (a segmentation fault,
-/// or "Fatal Python error: gilstate_tss_set"). And a lock whose `release()`
-/// never runs stays held in the backend, possibly for good.
+/// directory; a live writer's merge threads, and readers reloaded on other
+/// threads, do the same. A thread that takes the GIL while CPython finalises
+/// crashes the process (a segmentation fault, or "Fatal Python error:
+/// gilstate_tss_set"). And a lock whose `release()` never runs stays held in
+/// the backend, possibly for good.
 ///
 /// So the first Python directory registers an `atexit` hook. `atexit` hooks
 /// run while the interpreter is still fully usable, before finalisation.
@@ -87,15 +88,22 @@ const META_FILEPATH: &str = "meta.json";
 /// 1. Drains: with every call still allowed, waits (up to `DRAIN_TIMEOUT`)
 ///    until every reader reload started by a commit has completed, cleanup
 ///    included, and no call into Python is in progress. Commits never wait
-///    for their reloads; only shutdown does.
+///    for their reloads; only shutdown does. Other background work (a
+///    merge, a reload on a daemon thread) is not waited for as a whole.
 /// 2. Closes: from then on, calls into Python from any thread other than the
 ///    one running the hook fail with an error instead.
-/// 3. Releases every directory lock still held, such as the writer lock of
-///    an `IndexWriter` still alive at exit. CPython does not guarantee that
-///    objects alive at exit are ever destroyed, so the lock's own destructor
-///    cannot be relied on to release it.
+/// 3. Releases every directory lock this process still holds. Locks stay in
+///    the registry until actually released, so a release refused in step 2
+///    is done here; and CPython does not guarantee that objects alive at
+///    exit (such as an `IndexWriter`) are ever destroyed, so a lock's own
+///    destructor cannot be relied on.
+///
+/// After `fork()`, the child inherits the parent's locks and pending reloads
+/// but none of its threads. Locks remember the process that took them and
+/// are never released by another, and an `os.register_at_fork` handler
+/// clears the inherited state in the child.
 mod shutdown {
-    use std::sync::{Mutex, Weak};
+    use std::sync::{Mutex, MutexGuard};
 
     use futures::FutureExt;
     use tantivy::FutureResult;
@@ -112,17 +120,53 @@ mod shutdown {
     static HOOK: PyOnceLock<()> = PyOnceLock::new();
     /// Reader reloads started by commits and not yet known to be complete.
     static RELOADS: Mutex<Vec<FutureResult<()>>> = Mutex::new(Vec::new());
-    /// Every lock acquired through a Python directory and not yet dropped.
-    static LOCKS: Mutex<Vec<Weak<HeldLock>>> = Mutex::new(Vec::new());
+    /// Every lock acquired through a Python directory and not yet released.
+    static LOCKS: Mutex<Vec<Arc<HeldLock>>> = Mutex::new(Vec::new());
 
     /// Longest the hook waits for background work to finish.
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+    /// After that, how long calls already inside Python get to return.
+    const GRACE: Duration = Duration::from_secs(2);
 
-    /// Register the shutdown hook, once per process.
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `lock`, giving up at `deadline`: after a fork, a mutex held by a
+    /// parent thread at the time stays locked in the child for good.
+    fn lock_by<T>(
+        mutex: &Mutex<T>,
+        deadline: Instant,
+    ) -> Option<MutexGuard<'_, T>> {
+        loop {
+            match mutex.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    return Some(e.into_inner())
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Register the shutdown and fork hooks, once per process.
     pub(super) fn register(py: Python<'_>) -> PyResult<()> {
         HOOK.get_or_try_init(py, || {
             let hook = wrap_pyfunction!(stop_directory_callbacks, py)?;
             py.import("atexit")?.call_method1("register", (hook,))?;
+            let os = py.import("os")?;
+            if os.hasattr("register_at_fork")? {
+                let kwargs = pyo3::types::PyDict::new(py);
+                kwargs.set_item(
+                    "after_in_child",
+                    wrap_pyfunction!(forget_parent_state, py)?,
+                )?;
+                os.call_method("register_at_fork", (), Some(&kwargs))?;
+            }
             Ok::<_, PyErr>(())
         })?;
         Ok(())
@@ -130,7 +174,7 @@ mod shutdown {
 
     /// Remember a reload so shutdown can wait for it.
     pub(super) fn track_reload(reload: FutureResult<()>) {
-        let mut reloads = RELOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reloads = lock(&RELOADS);
         prune_finished(&mut reloads);
         reloads.push(reload);
     }
@@ -142,14 +186,16 @@ mod shutdown {
     }
 
     /// Remember a lock so shutdown can release it if nothing else does.
-    pub(super) fn track_lock(lock: &Arc<HeldLock>) {
-        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        locks.retain(|lock| lock.strong_count() > 0);
-        locks.push(Arc::downgrade(lock));
+    pub(super) fn track_lock(held: &Arc<HeldLock>) {
+        let mut locks = lock(&LOCKS);
+        locks.retain(|held| held.is_held());
+        locks.push(held.clone());
     }
 
-    fn idle() -> bool {
-        let mut reloads = RELOADS.lock().unwrap_or_else(|e| e.into_inner());
+    fn idle(deadline: Instant) -> bool {
+        let Some(mut reloads) = lock_by(&RELOADS, deadline) else {
+            return false;
+        };
         prune_finished(&mut reloads);
         reloads.is_empty() && IN_FLIGHT.load(Ordering::SeqCst) == 0
     }
@@ -159,21 +205,26 @@ mod shutdown {
         let _ = SHUTDOWN_THREAD.set(thread::current().id());
         STATE.store(DRAINING, Ordering::SeqCst);
         // Release the GIL: the work being waited for needs it.
-        let drained = py.detach(|| {
+        let (drained, locks) = py.detach(|| {
             let deadline = Instant::now() + DRAIN_TIMEOUT;
-            while !idle() && Instant::now() < deadline {
+            while !idle(deadline) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(1));
             }
-            let drained = idle();
+            let drained = idle(deadline);
             STATE.store(CLOSED, Ordering::SeqCst);
-            // Calls that started before the state changed are allowed to
+            // Calls that started before the state changed are given time to
             // finish; no new ones from other threads can start.
-            while IN_FLIGHT.load(Ordering::SeqCst) > 0
-                && Instant::now() < deadline
+            let grace = Instant::now() + GRACE;
+            while IN_FLIGHT.load(Ordering::SeqCst) > 0 && Instant::now() < grace
             {
                 thread::sleep(Duration::from_millis(1));
             }
-            drained
+            // Taken after closing: a lock dropped from now on by another
+            // thread cannot release itself, so it must be in this list.
+            let locks = lock_by(&LOCKS, grace + GRACE)
+                .map(|mut locks| std::mem::take(&mut *locks))
+                .unwrap_or_default();
+            (drained, locks)
         });
         if !drained {
             eprintln!(
@@ -182,15 +233,38 @@ mod shutdown {
                 DRAIN_TIMEOUT.as_secs()
             );
         }
-        let locks: Vec<_> = LOCKS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .filter_map(|lock| lock.upgrade())
-            .collect();
-        for lock in locks {
-            lock.release(py);
+        for held in locks {
+            held.release(py);
         }
+    }
+
+    /// In a child after `fork()`: the parent's threads, and so its in-flight
+    /// calls and reloads, don't exist here; its locks are not ours to
+    /// release (`HeldLock` checks the process too).
+    #[pyfunction]
+    fn forget_parent_state() {
+        IN_FLIGHT.store(0, Ordering::SeqCst);
+        let now = Instant::now();
+        if let Some(mut reloads) = lock_by(&RELOADS, now) {
+            // Their senders live in threads that don't exist in this process.
+            std::mem::forget(std::mem::take(&mut *reloads));
+        }
+        if let Some(mut locks) = lock_by(&LOCKS, now) {
+            locks.clear();
+        }
+    }
+
+    thread_local! {
+        /// How many directory calls this thread is inside of.
+        static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Whether this thread is running a directory method right now. Python
+    /// code run there (including garbage collection) may drop objects such
+    /// as an `IndexWriter`, whose destructor must then not block on this
+    /// thread's own work.
+    pub(crate) fn in_directory_call() -> bool {
+        DEPTH.with(|depth| depth.get() > 0)
     }
 
     /// Marks a call into Python as running; refused once closed.
@@ -202,6 +276,7 @@ mod shutdown {
             // then waits for the count, so a call is either refused or
             // waited for.
             IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+            DEPTH.with(|depth| depth.set(depth.get() + 1));
             let guard = InFlight(());
             if STATE.load(Ordering::SeqCst) == CLOSED
                 && SHUTDOWN_THREAD.get() != Some(&thread::current().id())
@@ -216,10 +291,13 @@ mod shutdown {
 
     impl Drop for InFlight {
         fn drop(&mut self) {
+            DEPTH.with(|depth| depth.set(depth.get() - 1));
             IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
+
+pub(crate) use shutdown::in_directory_call;
 
 /// Run `f` with the GIL, unless the interpreter is shutting down; see
 /// `shutdown`. Every call from the adapter into Python goes through here.
@@ -283,7 +361,32 @@ impl PyDirectory {
     }
 }
 
-/// Map a Python exception to the `io::ErrorKind` tantivy acts on.
+/// A Python exception raised by a directory method, carried through tantivy
+/// as the payload of an `io::Error`, so that `python_cause` can hand the
+/// original exception back to Python.
+struct PyDirectoryError {
+    /// "ExceptionType: message", for tantivy's error messages.
+    summary: String,
+    exception: Py<PyAny>,
+}
+
+impl fmt::Display for PyDirectoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+impl fmt::Debug for PyDirectoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // tantivy formats I/O errors with {:?}; keep that readable.
+        f.write_str(&self.summary)
+    }
+}
+
+impl std::error::Error for PyDirectoryError {}
+
+/// Map a Python exception to the `io::ErrorKind` tantivy acts on, keeping
+/// the exception itself.
 fn to_io_error(py: Python<'_>, err: PyErr) -> io::Error {
     let kind = if err.is_instance_of::<PyFileNotFoundError>(py) {
         io::ErrorKind::NotFound
@@ -294,8 +397,33 @@ fn to_io_error(py: Python<'_>, err: PyErr) -> io::Error {
     } else {
         io::ErrorKind::Other
     };
-    // "ExceptionType: message", so the cause survives into tantivy's error.
-    io::Error::new(kind, err.to_string())
+    io::Error::new(
+        kind,
+        PyDirectoryError {
+            summary: err.to_string(),
+            exception: err.into_value(py).into_any(),
+        },
+    )
+}
+
+/// A directory method's exception behind a tantivy error, if any. tantivy
+/// keeps I/O errors in a few variants but does not expose them through
+/// `Error::source`, so they are matched here. Needs no GIL, so errors that
+/// have nothing to do with a Python directory cost nothing extra.
+pub(crate) fn directory_exception(
+    err: &tantivy::TantivyError,
+) -> Option<&Py<PyAny>> {
+    use tantivy::directory::error::{LockError, OpenReadError, OpenWriteError};
+    use tantivy::TantivyError as E;
+    let io_error: &io::Error = match err {
+        E::IoError(e)
+        | E::OpenReadError(OpenReadError::IoError { io_error: e, .. })
+        | E::OpenWriteError(OpenWriteError::IoError { io_error: e, .. })
+        | E::LockFailure(LockError::IoError(e), _) => e,
+        _ => return None,
+    };
+    let cause = io_error.get_ref()?.downcast_ref::<PyDirectoryError>()?;
+    Some(&cause.exception)
 }
 
 fn path_str(path: &Path) -> io::Result<&str> {
@@ -435,9 +563,7 @@ impl Directory for PyDirectory {
                 })
                 .map_err(io_error)?;
             if let Some(handle) = handle {
-                let lock = Arc::new(HeldLock {
-                    handle: std::sync::Mutex::new(Some(handle)),
-                });
+                let lock = Arc::new(HeldLock::new(handle));
                 shutdown::track_lock(&lock);
                 return Ok(DirectoryLock::from(Box::new(PyLock(lock))));
             }
@@ -458,23 +584,42 @@ impl Directory for PyDirectory {
 }
 
 /// A lock taken through `acquire_lock`, released exactly once: when tantivy
-/// drops it, or by the shutdown hook if that comes first.
+/// drops it, or by the shutdown hook if that comes first. Never released by
+/// a process other than the one that took it (a forked child).
 pub(crate) struct HeldLock {
     /// The handle `acquire_lock` returned; `None` once released.
     handle: std::sync::Mutex<Option<Py<PyAny>>>,
+    pid: u32,
 }
 
 impl HeldLock {
-    fn take(&self) -> Option<Py<PyAny>> {
-        self.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
+    fn new(handle: Py<PyAny>) -> Self {
+        HeldLock {
+            handle: std::sync::Mutex::new(Some(handle)),
+            pid: std::process::id(),
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        self.handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// Release with the GIL held.
     fn release(&self, py: Python<'_>) {
-        if let Some(handle) = self.take() {
-            if let Err(e) = handle.call_method0(py, "release") {
-                eprintln!("tantivy: failed to release directory lock: {e}");
-            }
+        let handle =
+            self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(handle) = handle else {
+            return;
+        };
+        if self.pid != std::process::id() {
+            // A copy inherited through fork(): the lock is the parent's.
+            return;
+        }
+        if let Err(e) = handle.call_method0(py, "release") {
+            eprintln!("tantivy: failed to release directory lock: {e}");
         }
     }
 }
@@ -484,8 +629,8 @@ struct PyLock(Arc<HeldLock>);
 
 impl Drop for PyLock {
     fn drop(&mut self) {
-        // Refused only after the shutdown hook, which has already released
-        // every lock still held, this one included.
+        // Refused only once shutdown has closed; the lock is still in the
+        // shutdown registry then, and the hook releases it.
         let _ = with_gil(|py| self.0.release(py));
     }
 }

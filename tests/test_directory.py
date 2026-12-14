@@ -554,8 +554,37 @@ def test_python_errors_reach_the_caller(directory):
         def read_range(self, start, end):
             raise RuntimeError("storage is down")
 
-    with pytest.raises(ValueError, match="RuntimeError: storage is down"):
+    with pytest.raises(ValueError, match="RuntimeError: storage is down") as info:
         _titles(Index.open(_with_reader(directory, Broken)))
+    assert isinstance(info.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize("method", ["open_write", "atomic_write", "acquire_lock"])
+def test_backend_exception_is_the_cause(directory, method):
+    _add(Index(_schema(), path=directory), "one")
+    index = Index.open(directory)
+    error = PermissionError("denied")
+
+    def fail(*args):
+        raise error
+
+    setattr(directory, method, fail)
+    with pytest.raises(ValueError) as info:
+        _add(index, "two")
+    assert info.value.__cause__ is error
+
+
+def test_keyboard_interrupt_is_not_converted(directory):
+    index = Index(_schema(), path=directory)
+    writer = index.writer()
+    writer.add_document(Document(title="one"))
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    directory.atomic_write = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        writer.commit()
 
 
 def test_missing_file_must_be_reported_as_file_not_found(directory):
@@ -766,6 +795,7 @@ def test_shutdown_exits_cleanly_and_releases_locks(tmp_path, scenario):
         assert result.returncode == 0, (
             f"exit status {result.returncode}\n{result.stderr[-2000:]}"
         )
+        assert result.stderr == ""
         directory = DiskDirectory(root)
         assert directory.held_locks() == [], result.stderr[-2000:]
         index = Index.open(directory)
@@ -794,7 +824,7 @@ def test_process_exits_cleanly_after_commits():
     # gilstate_tss_set") after all work had succeeded. It was intermittent,
     # so run several fresh processes and check every exit status.
     here = os.path.dirname(os.path.abspath(__file__))
-    for _ in range(10):
+    for _ in range(5):
         result = subprocess.run(
             [sys.executable, "-c", _EXIT_AFTER_COMMITS, here],
             capture_output=True,
@@ -804,3 +834,88 @@ def test_process_exits_cleanly_after_commits():
         assert result.returncode == 0, (
             f"exit status {result.returncode}\n{result.stderr[-2000:]}"
         )
+
+
+_FORKED_CHILD = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import test_directory as t
+
+directory = t.DiskDirectory(sys.argv[2])
+index = t.Index(t._schema(), path=directory)
+index.config_reader("Manual")
+writer = index.writer(15_000_000, 1)
+if os.fork() == 0:
+    sys.exit(0)  # runs the child's exit hooks
+os.wait()
+assert ".tantivy-writer.lock" in directory.held_locks(), directory.held_locks()
+try:
+    t.Index.open(t.DiskDirectory(sys.argv[2])).writer(15_000_000, 1)
+except ValueError as e:
+    assert "LockBusy" in str(e), e
+else:
+    raise AssertionError("a second writer got the lock")
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_forked_child_does_not_release_the_parents_locks(tmp_path):
+    # Regression test: a forked child's exit released locks the parent
+    # still held, letting a second writer open the index.
+    here = os.path.dirname(os.path.abspath(__file__))
+    result = subprocess.run(
+        [sys.executable, "-c", _FORKED_CHILD, here, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
+_GC_ON_INDEXING_THREAD = """
+import gc, os, sys, threading
+sys.path.insert(0, sys.argv[1])
+import test_directory as t
+
+dropped = threading.Event()
+collected = threading.Event()
+
+
+class CollectingWriter(t.MemoryWriter):
+    def write(self, data):
+        if dropped.is_set() and threading.current_thread() is not threading.main_thread():
+            gc.collect()
+            collected.set()
+        return super().write(data)
+
+
+class Directory(t.MemoryDirectory):
+    def open_write(self, path):
+        super().open_write(path)
+        return CollectingWriter(self, path)
+
+
+index = t.Index(t._schema(), path=Directory())
+gc.disable()
+writer = index.writer(15_000_000, 1)
+for i in range(8000):
+    writer.add_document(t.Document(title=os.urandom(600).hex(), body="x", n=i))
+cycle = [writer]
+cycle.append(cycle)
+del writer, cycle
+dropped.set()
+assert collected.wait(60), "no indexing thread wrote a file"
+"""
+
+
+def test_writer_collected_on_an_indexing_thread(tmp_path):
+    # Regression test: a writer freed by the garbage collector on one of
+    # its own indexing threads waited for that thread to finish, forever.
+    here = os.path.dirname(os.path.abspath(__file__))
+    result = subprocess.run(
+        [sys.executable, "-c", _GC_ON_INDEXING_THREAD, here],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]

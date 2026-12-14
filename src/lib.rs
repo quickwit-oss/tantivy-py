@@ -9,7 +9,7 @@ mod facet;
 mod index;
 mod parser_error;
 mod pre_tokenized;
-mod py_directory;
+pub(crate) mod py_directory;
 mod query;
 mod query_grammar;
 mod schema;
@@ -158,7 +158,25 @@ fn query_parser_error(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-pub(crate) fn to_pyerr<E: ToString>(err: E) -> PyErr {
+pub(crate) fn to_pyerr<E: ToString + 'static>(err: E) -> PyErr {
+    // An error raised by a Python directory method keeps its exception: an
+    // interrupt (KeyboardInterrupt, SystemExit, ...) propagates as itself,
+    // and anything else becomes the ValueError's __cause__.
+    let any: &dyn std::any::Any = &err;
+    if let Some(exception) = any
+        .downcast_ref::<tv::TantivyError>()
+        .and_then(py_directory::directory_exception)
+    {
+        return Python::attach(|py| {
+            let cause = PyErr::from_value(exception.bind(py).clone());
+            if !cause.is_instance_of::<exceptions::PyException>(py) {
+                return cause;
+            }
+            let chained = exceptions::PyValueError::new_err(err.to_string());
+            chained.set_cause(py, Some(cause));
+            chained
+        });
+    }
     exceptions::PyValueError::new_err(err.to_string())
 }
 
