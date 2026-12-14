@@ -1274,7 +1274,8 @@ search for an index.</li>
 
 <p>Returns True if an index exists at the given path, False otherwise.</p>
 
-<p>Raises OSError if the directory cannot be opened.</p>
+<p>Raises ValueError if the path cannot be opened or the directory
+object fails.</p>
 </div>
 
 
