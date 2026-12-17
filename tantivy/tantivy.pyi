@@ -1,8 +1,13 @@
 import datetime
+import os
 from enum import Enum
 from types import TracebackType
 from typing import Any, Optional, Sequence, TypeAlias, TypeVar, Union
 from typing_extensions import Self
+
+from .directory import Directory
+
+_IndexPath: TypeAlias = Union[str, "os.PathLike[str]", Directory]
 
 
 class Schema:
@@ -552,7 +557,7 @@ class Index:
     def __new__(
         cls,
         schema: Schema,
-        path: Optional[str] = None,
+        path: Optional[_IndexPath] = None,
         reuse: bool = True,
         sort_by_field: Optional[str] = None,
         sort_order: Order = Order.Asc,
@@ -560,7 +565,7 @@ class Index:
         pass
 
     @staticmethod
-    def open(path: str) -> Index:
+    def open(path: _IndexPath) -> Index:
         pass
 
     def writer(self, heap_size: int = 128_000_000, num_threads: int = 0) -> IndexWriter:
@@ -575,11 +580,11 @@ class Index:
         pass
 
     @staticmethod
-    def exists(path: str) -> bool:
+    def exists(path: _IndexPath) -> bool:
         pass
 
     @staticmethod
-    def is_compatible(path: str) -> bool:
+    def is_compatible(path: _IndexPath) -> bool:
         pass
 
     @property
