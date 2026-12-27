@@ -78,6 +78,74 @@ Tantivy is, in fact, strongly inspired by Lucene's design.</p>
                 </section>
 </main>
 
+## DateTimePrecision
+
+<main class="pdoc">
+<section id="DateTimePrecision">
+                    <div class="attr class">
+            
+    <span class="def">class</span>
+    <span class="name">DateTimePrecision</span>:
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision"></a>
+    
+            <div class="docstring"><p>Enum representing precision for fast date field truncation.</p>
+</div>
+
+
+                            <div id="DateTimePrecision.Microseconds" class="classattr">
+                                <div class="attr variable">
+            <span class="name">Microseconds</span>        =
+<span class="default_value"><a href="#DateTimePrecision.Microseconds">DateTimePrecision.Microseconds</a></span>
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision.Microseconds"></a>
+    
+    
+
+                            </div>
+                            <div id="DateTimePrecision.Milliseconds" class="classattr">
+                                <div class="attr variable">
+            <span class="name">Milliseconds</span>        =
+<span class="default_value"><a href="#DateTimePrecision.Milliseconds">DateTimePrecision.Milliseconds</a></span>
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision.Milliseconds"></a>
+    
+    
+
+                            </div>
+                            <div id="DateTimePrecision.Nanoseconds" class="classattr">
+                                <div class="attr variable">
+            <span class="name">Nanoseconds</span>        =
+<span class="default_value"><a href="#DateTimePrecision.Nanoseconds">DateTimePrecision.Nanoseconds</a></span>
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision.Nanoseconds"></a>
+    
+    
+
+                            </div>
+                            <div id="DateTimePrecision.Seconds" class="classattr">
+                                <div class="attr variable">
+            <span class="name">Seconds</span>        =
+<span class="default_value"><a href="#DateTimePrecision.Seconds">DateTimePrecision.Seconds</a></span>
+
+        
+    </div>
+    <a class="headerlink" href="#DateTimePrecision.Seconds"></a>
+    
+    
+
+                            </div>
+                </section>
+</main>
+
 ## DocAddress
 
 <main class="pdoc">
@@ -1140,8 +1208,11 @@ including stemmer languages without a builtin stop word list.</p>
 
 <ul>
 <li><strong>schema (Schema):</strong>  The schema of the index.</li>
-<li><strong>path (str, optional):</strong>  The path where the index should be stored. If
-no path is provided, the index will be stored in memory.</li>
+<li><strong>path (str | os.PathLike | Directory, optional):</strong>  Where the index
+should be stored: a filesystem path, or a directory object
+implementing <code>tantivy.Directory</code>, which lets an index be stored
+anywhere, such as in object storage. If no path is provided, the
+index will be stored in memory.</li>
 <li><strong>reuse (bool, optional):</strong>  Should we open an existing index if one exists
 or always create a new one.</li>
 <li><strong>sort_by_field (str, optional):</strong>  Store documents sorted by this field,
@@ -1196,12 +1267,15 @@ reader should create.</li>
 <h6 id="arguments">Arguments:</h6>
 
 <ul>
-<li><strong>path:</strong>  The path where tantivy will search for an index.</li>
+<li><strong>path (str | os.PathLike | Directory):</strong>  The path, or directory
+object implementing <code>tantivy.Directory</code>, where tantivy will
+search for an index.</li>
 </ul>
 
 <p>Returns True if an index exists at the given path, False otherwise.</p>
 
-<p>Raises OSError if the directory cannot be opened.</p>
+<p>Raises ValueError if the path cannot be opened or the directory
+object fails.</p>
 </div>
 
 
@@ -1228,7 +1302,9 @@ rebuilding it).</p>
 <h6 id="arguments">Arguments:</h6>
 
 <ul>
-<li><strong>path (str):</strong>  The directory containing the index.</li>
+<li><strong>path (str | os.PathLike | Directory):</strong>  The directory containing
+the index, or a directory object implementing
+<code>tantivy.Directory</code>.</li>
 </ul>
 
 <p>Returns True if the index is compatible, False if it was built with an
@@ -1250,7 +1326,14 @@ could not be read for any other reason.</p>
     </div>
     <a class="headerlink" href="#Index.open"></a>
     
-            <div class="docstring"><p>The type of the None singleton.</p>
+            <div class="docstring"><p>Open an existing index.</p>
+
+<h6 id="arguments">Arguments:</h6>
+
+<ul>
+<li><strong>path (str | os.PathLike | Directory):</strong>  A filesystem path, or a
+directory object implementing <code>tantivy.Directory</code>.</li>
+</ul>
 </div>
 
 
@@ -2594,7 +2677,7 @@ given a document id.</li>
                                 <div class="attr function">
             
         <span class="def">def</span>
-        <span class="name">add_date_field</span><span class="signature pdoc-code condensed">(<span class="param"><span class="bp">self</span>, </span><span class="param"><span class="o">/</span>, </span><span class="param"><span class="n">name</span>, </span><span class="param"><span class="n">stored</span><span class="o">=</span><span class="kc">False</span>, </span><span class="param"><span class="n">indexed</span><span class="o">=</span><span class="kc">False</span>, </span><span class="param"><span class="n">fast</span><span class="o">=</span><span class="kc">False</span></span><span class="return-annotation">):</span></span>
+        <span class="name">add_date_field</span><span class="signature pdoc-code multiline">(<span class="param">    <span class="bp">self</span>,</span><span class="param">    <span class="o">/</span>,</span><span class="param">    <span class="n">name</span>,</span><span class="param">    <span class="n">stored</span><span class="o">=</span><span class="kc">False</span>,</span><span class="param">    <span class="n">indexed</span><span class="o">=</span><span class="kc">False</span>,</span><span class="param">    <span class="n">fast</span><span class="o">=</span><span class="kc">False</span>,</span><span class="param">    <span class="n">precision</span><span class="o">=</span><span class="bp">Ellipsis</span></span><span class="return-annotation">):</span></span>
 
         
     </div>
@@ -2614,6 +2697,12 @@ Defaults to False.</li>
 field is a column-oriented fashion storage for tantivy. It is
 designed for the fast random access of some document fields
 given a document id.</li>
+<li><strong>precision (DateTimePrecision, optional):</strong>  Precision of the values
+in the fast field, which is used for sorting, range queries
+and aggregations. Has no effect if <code>fast</code> is False. Indexed
+values are always truncated to seconds and stored values keep
+their full precision. Defaults to <a href="#DateTimePrecision.Seconds">DateTimePrecision.Seconds</a>.
+(note: Python <code>datetime</code> has microsecond resolution).</li>
 </ul>
 
 <p>Returns the associated field handle.

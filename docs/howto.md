@@ -13,6 +13,143 @@ can succeed.
 Note that the bindings are using [PyO3](https://github.com/PyO3/pyo3), which
 only supports python3.
 
+## Store an index somewhere other than local disk
+
+`Index`, `Index.open`, `Index.exists` and `Index.is_compatible` take a
+filesystem path (a `str` or any `os.PathLike`, such as `pathlib.Path`), or
+any object implementing the `tantivy.Directory` protocol. tantivy then reads and writes the index through that object, which can keep
+the files anywhere: object storage, a database, memory. tantivy-py itself
+only ships the filesystem and in-memory (`path=None`) storage; support for
+other storage belongs in separate packages built on this protocol.
+
+A directory needs these methods. Paths are file names relative to the
+index's root, such as `meta.json`.
+
+| Method | Does |
+|--------|------|
+| `open_read(path) -> reader` | Open a file; raise `FileNotFoundError` if missing. The reader has `size()` and `read_range(start, end)`, which returns exactly bytes `start` to `end`. |
+| `exists(path) -> bool` | Whether a file exists. Return `False` only if it is definitely absent; raise on any other error. |
+| `delete(path)` | Delete a file; raise `FileNotFoundError` if missing. |
+| `atomic_read(path) -> bytes` | A whole (small) file; raise `FileNotFoundError` if missing. |
+| `atomic_write(path, data)` | Replace a file atomically. Writing `meta.json` is a commit. |
+| `open_write(path) -> writer` | Start a new file; raise `FileExistsError` if it exists. The writer gets `write(data)` calls with chunks of at most 1 MiB, each returning `None` or `len(data)`, then `close()`, after which the file must be visible. An optional `abort()` is called instead if tantivy abandons the file or a write failed. |
+| `acquire_lock(path) -> handle or None` | Take a lock without waiting, returning a handle with `release()`, or `None` if it is already held (by this process too). |
+
+tantivy calls these from several threads at once, so they must be
+thread-safe. A reader must keep returning the same bytes for as long as it
+exists, even after its file is deleted: searchers opened before a merge keep
+reading the segments they started with. Index files are written once and
+never changed, so a directory over slow storage can cache reads safely;
+tantivy-py does no caching itself. Locks must exclude other processes too if
+the storage is shared. When `close()` or `atomic_write()` returns, the data
+must be durable and visible to other processes.
+
+A complete in-memory example:
+
+```python
+import threading
+
+import tantivy
+
+
+class MemoryDirectory:
+    def __init__(self):
+        self.files = {}
+        self.locks = set()
+        self.mutex = threading.Lock()
+
+    def open_read(self, path):
+        with self.mutex:
+            if path not in self.files:
+                raise FileNotFoundError(path)
+            data = self.files[path]
+
+        # Holds the immutable bytes, so it outlives a deletion.
+        class Reader:
+            def size(self):
+                return len(data)
+
+            def read_range(self, start, end):
+                return data[start:end]
+
+        return Reader()
+
+    def exists(self, path):
+        with self.mutex:
+            return path in self.files
+
+    def delete(self, path):
+        with self.mutex:
+            if path not in self.files:
+                raise FileNotFoundError(path)
+            del self.files[path]
+
+    def atomic_read(self, path):
+        with self.mutex:
+            if path not in self.files:
+                raise FileNotFoundError(path)
+            return self.files[path]
+
+    def atomic_write(self, path, data):
+        with self.mutex:
+            self.files[path] = bytes(data)
+
+    def open_write(self, path):
+        with self.mutex:
+            if path in self.files:
+                raise FileExistsError(path)
+        directory, chunks = self, []
+
+        class Writer:
+            def write(self, data):
+                chunks.append(bytes(data))
+
+            def close(self):
+                with directory.mutex:
+                    directory.files[path] = b"".join(chunks)
+
+        return Writer()
+
+    def acquire_lock(self, path):
+        with self.mutex:
+            if path in self.locks:
+                return None
+            self.locks.add(path)
+        directory = self
+
+        class Lock:
+            def release(self):
+                with directory.mutex:
+                    directory.locks.discard(path)
+
+        return Lock()
+
+
+storage = MemoryDirectory()
+schema = tantivy.SchemaBuilder().add_text_field("title", stored=True).build()
+index = tantivy.Index(schema, path=storage)
+
+writer = index.writer()
+writer.add_document(tantivy.Document(title="The Old Man and the Sea"))
+writer.commit()
+writer.wait_merging_threads()
+
+reopened = tantivy.Index.open(storage)
+searcher = reopened.searcher()
+assert searcher.search(reopened.parse_query("sea", ["title"]), 1).count == 1
+assert isinstance(storage, tantivy.Directory)
+```
+
+`tantivy.Directory`, `tantivy.FileReader`, `tantivy.FileWriter` and
+`tantivy.DirectoryLock` are `typing.Protocol` classes for type checkers; a
+directory doesn't need to inherit from them. Their docstrings (see the API
+reference for `tantivy.directory`) give the full contract, including error
+reporting, durability, locking and what happens at interpreter exit.
+
+A commit made through an `Index` is picked up by its searchers shortly after
+`commit()` returns, in the background. Call `index.reload()` to see it
+straight away, or to pick up commits made by another process.
+
 ## Set up a development environment to work on tantivy-py itself
 
 Since tantivy-py includes Rust code, you need a working Rust toolchain.

@@ -15,6 +15,7 @@ nav:
   - Reference:
       - Query Language: reference.md
       - API: api/tantivy/tantivy.md
+      - Directory protocol: api/tantivy/directory.md
   - Contributing: contributing.md
   - About: about.md
 theme: readthedocs

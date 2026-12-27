@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use pyo3::{exceptions, prelude::*, types::PyAny};
 
 use crate::{
+    directory::IndexLocation,
     document::{extract_value_for_type, Document},
     get_field,
     parser_error::QueryParserErrorIntoPy,
@@ -16,7 +17,6 @@ use crate::{
 };
 use tantivy as tv;
 use tantivy::{
-    directory::MmapDirectory,
     schema::{
         document::TantivyDocument, NamedFieldDocument, OwnedValue as Value,
         Term,
@@ -62,6 +62,28 @@ impl IndexWriter {
                 "IndexWriter was consumed and no longer in a valid state",
             )
         })
+    }
+}
+
+impl Drop for IndexWriter {
+    /// Dropping a tantivy `IndexWriter` joins its indexing threads and
+    /// releases the writer lock. Python drops the writer with the GIL held,
+    /// and with a Python `Directory` those threads (and the lock release)
+    /// call back into Python, so holding the GIL while joining them would
+    /// deadlock. Release it for the duration.
+    fn drop(&mut self) {
+        let Some(writer) = self.inner_index_writer.take() else {
+            return;
+        };
+        if crate::py_directory::in_directory_call() {
+            // Python dropped the writer while running a directory method,
+            // for example by garbage collection, possibly on one of this
+            // writer's own threads, which joining would wait on forever.
+            // Drop it elsewhere instead.
+            std::thread::spawn(move || drop(writer));
+        } else {
+            Python::attach(|py| py.detach(move || drop(writer)));
+        }
     }
 }
 
@@ -326,8 +348,11 @@ impl IndexWriter {
 ///
 /// Args:
 ///     schema (Schema): The schema of the index.
-///     path (str, optional): The path where the index should be stored. If
-///         no path is provided, the index will be stored in memory.
+///     path (str | os.PathLike | Directory, optional): Where the index
+///         should be stored: a filesystem path, or a directory object
+///         implementing `tantivy.Directory`, which lets an index be stored
+///         anywhere, such as in object storage. If no path is provided, the
+///         index will be stored in memory.
 ///     reuse (bool, optional): Should we open an existing index if one exists
 ///         or always create a new one.
 ///     sort_by_field (str, optional): Store documents sorted by this field,
@@ -347,10 +372,17 @@ pub(crate) struct Index {
 
 #[pymethods]
 impl Index {
+    /// Open an existing index.
+    ///
+    /// Args:
+    ///     path (str | os.PathLike | Directory): A filesystem path, or a
+    ///         directory object implementing `tantivy.Directory`.
     #[staticmethod]
-    fn open(py: Python, path: &str) -> PyResult<Index> {
+    fn open(py: Python, path: &Bound<PyAny>) -> PyResult<Index> {
+        let location = IndexLocation::from_py(path)?;
         py.detach(move || {
-            let index = tv::Index::open_in_dir(path).map_err(to_pyerr)?;
+            let directory = location.open_as_index_dir()?;
+            let index = tv::Index::open(directory).map_err(to_pyerr)?;
 
             Index::register_custom_text_analyzers(&index);
 
@@ -364,11 +396,12 @@ impl Index {
     fn new(
         py: Python,
         schema: &Schema,
-        path: Option<&str>,
+        path: Option<&Bound<PyAny>>,
         reuse: bool,
         sort_by_field: Option<String>,
         sort_order: Order,
     ) -> PyResult<Self> {
+        let location = path.map(IndexLocation::from_py).transpose()?;
         py.detach(move || {
             let settings = tv::IndexSettings {
                 sort_by_field: sort_by_field.map(|field| {
@@ -379,9 +412,9 @@ impl Index {
                 }),
                 ..tv::IndexSettings::default()
             };
-            let index = match path {
-                Some(p) => {
-                    let directory = MmapDirectory::open(p).map_err(to_pyerr)?;
+            let index = match location {
+                Some(location) => {
+                    let directory = location.open()?;
                     if reuse {
                         tv::Index::builder()
                             .schema(schema.inner.clone())
@@ -498,16 +531,20 @@ impl Index {
 
     /// Check if the given path contains an existing index.
     /// Args:
-    ///     path: The path where tantivy will search for an index.
+    ///     path (str | os.PathLike | Directory): The path, or directory
+    ///         object implementing `tantivy.Directory`, where tantivy will
+    ///         search for an index.
     ///
     /// Returns True if an index exists at the given path, False otherwise.
     ///
-    /// Raises OSError if the directory cannot be opened.
+    /// Raises ValueError if the path cannot be opened or the directory
+    /// object fails.
     #[staticmethod]
-    fn exists(py: Python, path: &str) -> PyResult<bool> {
+    fn exists(py: Python, path: &Bound<PyAny>) -> PyResult<bool> {
+        let location = IndexLocation::from_py(path)?;
         py.detach(move || {
-            let directory = MmapDirectory::open(path).map_err(to_pyerr)?;
-            tv::Index::exists(&directory).map_err(to_pyerr)
+            let directory = location.open()?;
+            tv::Index::exists(&*directory).map_err(to_pyerr)
         })
     }
 
@@ -521,7 +558,9 @@ impl Index {
     /// rebuilding it).
     ///
     /// Args:
-    ///     path (str): The directory containing the index.
+    ///     path (str | os.PathLike | Directory): The directory containing
+    ///         the index, or a directory object implementing
+    ///         `tantivy.Directory`.
     ///
     /// Returns True if the index is compatible, False if it was built with an
     /// unsupported index format version.
@@ -529,9 +568,11 @@ impl Index {
     /// Raises ValueError if no index could be found at the given path or if it
     /// could not be read for any other reason.
     #[staticmethod]
-    fn is_compatible(py: Python, path: &str) -> PyResult<bool> {
+    fn is_compatible(py: Python, path: &Bound<PyAny>) -> PyResult<bool> {
+        let location = IndexLocation::from_py(path)?;
         py.detach(move || {
-            match tv::Index::open_in_dir(path)
+            let directory = location.open_as_index_dir()?;
+            match tv::Index::open(directory)
                 .and_then(|index| index.reader().map(|_| ()))
             {
                 Ok(()) => Ok(true),
